@@ -234,3 +234,177 @@ def _blob_xy(rig, T_ref_board, obs, height) -> np.ndarray:
     d_b = Tb[:3, :3] @ d
     s = (height / 2.0 - o_b[2]) / d_b[2]
     return (o_b + s * d_b)[:2]
+
+
+## ------------------------------------------------------------------ ##
+## Full 6-dof pose, for a box that is NOT resting on the table
+## ------------------------------------------------------------------ ##
+##
+## Same silhouette idea, with the box free to translate and rotate.  Two
+## things change because the box is now usually in the gripper:
+##
+##   * Occlusion.  A finger in front of the box removes cube-coloured
+##     pixels, so the observed outline runs INSIDE the true one there.  The
+##     terms are therefore asymmetric: a cube-coloured pixel OUTSIDE the
+##     model is a hard error (nothing can add cube colour), while a model
+##     edge with no observed edge near it, or an observed edge inside the
+##     model, is capped at `trunc_px` and down-weighted -- that is what an
+##     occluder looks like.
+##   * Ambiguity.  Two 640x480 silhouettes of a 3 cm cube constrain the
+##     rotation weakly, so the fit is a TRACKER: it starts from the previous
+##     pose (or a prior from the gripper) and corrects it, rather than
+##     searching from nothing.
+##
+## Residuals have a fixed length (samples per camera), as least_squares
+## needs, and are in pixels, so `rms_px` stays comparable with fit_box.
+
+
+def box_corners_T(T: np.ndarray, size: Tuple[float, float, float]
+                  ) -> np.ndarray:
+    """(8, 3) corners of a box whose CENTRE has pose T (4x4), in the same
+    order as box_corners: bottom four, then top four (so BOX_EDGES apply)."""
+    W, D, H = size
+    xy = np.array([[-W, -D], [W, -D], [W, D], [-W, D]]) / 2.0
+    local = np.vstack([np.c_[xy, np.full(4, -H / 2)],
+                       np.c_[xy, np.full(4, H / 2)]])
+    return local @ T[:3, :3].T + T[:3, 3]
+
+
+def _perimeter_samples(poly: np.ndarray, n: int) -> np.ndarray:
+    """n points evenly spaced (by arc length) around a closed polygon."""
+    nxt = np.roll(poly, -1, axis=0)
+    seg = np.linalg.norm(nxt - poly, axis=1)
+    cum = np.r_[0.0, np.cumsum(seg)]
+    if cum[-1] <= 1e-9:
+        return np.repeat(poly[:1], n, axis=0)
+    s = (np.arange(n) + 0.5) / n * cum[-1]
+    k = np.clip(np.searchsorted(cum, s, side="right") - 1, 0, len(poly) - 1)
+    t = ((s - cum[k]) / np.maximum(seg[k], 1e-12))[:, None]
+    return poly[k] + t * (nxt[k] - poly[k])
+
+
+def _so3_exp(w: np.ndarray) -> np.ndarray:
+    th = float(np.linalg.norm(w))
+    if th < 1e-12:
+        return np.eye(3)
+    k = w / th
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + np.sin(th) * K + (1 - np.cos(th)) * K @ K
+
+
+def _so3_log(R: np.ndarray) -> np.ndarray:
+    c = np.clip((np.trace(R) - 1) / 2, -1.0, 1.0)
+    th = float(np.arccos(c))
+    if th < 1e-9:
+        return np.zeros(3)
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    if np.pi - th < 1e-6:          # 180 deg: use the axis from R + I
+        A = (R + np.eye(3)) / 2
+        k = np.sqrt(np.clip(np.diag(A), 0, None))
+        k *= np.sign(A[np.argmax(k)] + 1e-12)
+        return th * k / np.linalg.norm(k)
+    return th * w / (2 * np.sin(th))
+
+
+def fit_box_6dof(rig, obs: Dict[str, Observation],
+                 size: Tuple[float, float, float], T0: np.ndarray,
+                 prior: Optional[np.ndarray] = None,
+                 prior_sigma: Tuple[float, float] = (3.0, 5.0),
+                 n_samples: int = 48, trunc_px: float = 6.0,
+                 occluded_weight: float = 0.3,
+                 max_nfev: int = 80,
+                 weights: Optional[Dict[str, float]] = None,
+                 resting_on: Optional[Tuple[np.ndarray, float, float]] = None
+                 ) -> Dict[str, object]:
+    """Refine the 6-dof pose T (box centre, rig reference frame) from T0.
+
+    `prior` (4x4, same frame) adds a soft pull toward a predicted pose --
+    the gripper-carried pose while the box is held -- with `prior_sigma` =
+    (degrees, millimetres) counted as one pixel of silhouette error.
+    `weights` scales each camera's residuals (default 1): a view that sees
+    only part of the predicted silhouette should pull less.  `rig` only has
+    to support rig[name] -> a posed camera, so a moving camera can be passed
+    in a plain dict alongside the static ones.
+    `resting_on` = (T_ref_table, sigma_mm, sigma_deg): a box not held rests
+    on one face, so pull toward one box axis along the table normal and the
+    centre at half the box's extent along that axis -- silhouettes alone can
+    be matched by tilting the box instead of moving it.
+    Returns T, the per-camera RMS of the outside (hard) term and of all
+    terms, and the optimiser's own success flag."""
+    import cv2
+    from scipy.optimize import least_squares
+
+    names = list(obs)
+    R0, t0 = T0[:3, :3], T0[:3, 3]
+    contour_pts = {}
+    for n in names:
+        c = obs[n].contour
+        idx = np.linspace(0, len(c) - 1, n_samples).round().astype(int)
+        contour_pts[n] = c[idx]
+
+    def pose(x):
+        T = np.eye(4)
+        T[:3, :3] = R0 @ _so3_exp(x[:3])
+        T[:3, 3] = t0 + x[3:]
+        return T
+
+    def per_camera(T, n):
+        uv = rig[n].project_ref(box_corners_T(T, size))
+        if not np.isfinite(uv).all():
+            big = np.full(n_samples, 50.0)
+            return big, big, big
+        hull = cv2.convexHull(uv.astype(np.float32)).reshape(-1, 2)
+        a = np.minimum(_bilinear(obs[n].dt, _perimeter_samples(hull, n_samples)),
+                       trunc_px)
+        poly = hull.reshape(-1, 1, 2)
+        d = np.array([cv2.pointPolygonTest(poly, (float(u), float(v)), True)
+                      for u, v in contour_pts[n]])      # + inside
+        outside = np.maximum(-d, 0.0)
+        inside = np.minimum(np.maximum(d, 0.0), trunc_px)
+        return a, outside, inside
+
+    def residual(x):
+        T = pose(x)
+        parts = []
+        for n in names:
+            a, outside, inside = per_camera(T, n)
+            w = 1.0 if weights is None else float(weights.get(n, 1.0))
+            parts += [w * occluded_weight * a, w * outside,
+                      w * occluded_weight * inside]
+        if resting_on is not None:
+            T_rt, s_mm, s_deg = resting_on
+            normal = T_rt[:3, 2]
+            along = T[:3, :3].T @ normal           # table normal in box axes
+            k = int(np.argmax(np.abs(along)))
+            other = np.delete(along, k)
+            tilt = np.degrees(np.arctan2(np.linalg.norm(other), abs(along[k])))
+            height = float((T[:3, 3] - T_rt[:3, 3]) @ normal) - size[k] / 2.0
+            parts.append(np.array([tilt / s_deg, height * 1e3 / s_mm]))
+        if prior is not None:
+            dR = _so3_log(prior[:3, :3].T @ T[:3, :3])
+            parts.append(np.degrees(dR) / prior_sigma[0])
+            parts.append((T[:3, 3] - prior[:3, 3]) * 1e3 / prior_sigma[1])
+        return np.concatenate(parts)
+
+    sol = least_squares(residual, np.zeros(6), x_scale=[0.05] * 3 + [0.005] * 3,
+                        diff_step=1e-4, max_nfev=max_nfev, loss="soft_l1",
+                        f_scale=3.0)
+    T = pose(sol.x)
+    out_rms, all_rms = {}, {}
+    for n in names:
+        a, outside, inside = per_camera(T, n)
+        out_rms[n] = float(np.sqrt(np.mean(outside ** 2)))
+        all_rms[n] = float(np.sqrt(np.mean(np.r_[a, outside, inside] ** 2)))
+    return {"T": T, "outside_rms_px": out_rms, "rms_px": all_rms,
+            "success": bool(sol.success), "nfev": int(sol.nfev)}
+
+
+def cube_orientations(size: Tuple[float, float, float]) -> list:
+    """Rotations that put the box in each of its distinct resting
+    orientations (any face down, 4 yaws), for re-acquiring a lost track."""
+    out = []
+    for up in (np.eye(3), _so3_exp(np.array([np.pi / 2, 0, 0])),
+               _so3_exp(np.array([0, np.pi / 2, 0]))):
+        for k in range(4):
+            out.append(_so3_exp(np.array([0, 0, k * np.pi / 2])) @ up)
+    return out

@@ -16,7 +16,6 @@
     "    python calibration/camera_mount.py --camera left_wrist",
     "  will report it as CALIBRATED instead of nominal."
   ],
-
   "_SCHEMA": {
     "rigid_to": "URDF link the camera is bolted to, e.g. 'left_gripper_base'. For a static room camera use 'base' (the world frame) and give T_world_camera.",
     "matrix_4x4_row_major": "T_<rigid_to>_<camera>, row-major 4x4. Maps points from the CAMERA optical frame into the <rigid_to> frame; equivalently it IS the camera's pose expressed in <rigid_to>. Metres.",
@@ -27,19 +26,155 @@
     "n_samples": "optional, how many robot poses / board views went in",
     "note": "optional free text: date, operator, board used, anything a future reader needs"
   },
-
   "_EXAMPLE_DO_NOT_USE": {
     "rigid_to": "left_gripper_base",
     "matrix_4x4_row_major": [
-      [1.0, 0.0, 0.0, 0.0],
-      [0.0, 1.0, 0.0, 0.0],
-      [0.0, 0.0, 1.0, 0.0],
-      [0.0, 0.0, 0.0, 1.0]
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
     ],
     "provenance": "calibrated:example",
     "validated": false,
     "note": "Identity placeholder showing the shape only. Keys starting with '_' are ignored by the loader."
   },
-
-  "cameras": {}
+  "cameras": {
+    "top_scene": {
+      "rigid_to": "base",
+      "matrix_4x4_row_major": [
+        [
+          -0.9983323966343937,
+          0.04400173771552584,
+          0.03736673531688475,
+          -0.0019221090317311854
+        ],
+        [
+          0.024295008268182837,
+          0.9074408600743257,
+          -0.4194768623426297,
+          0.4134748477843435
+        ],
+        [
+          -0.05236581330865569,
+          -0.41786951617171436,
+          -0.9069966312235896,
+          0.8795618263202026
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "provenance": "calibrated:scene_extrinsics_20261011_203325",
+      "validated": false,
+      "rms_error": 9.093454649386553,
+      "rms_error_units": "mm (robot-vs-camera anchor residual)",
+      "n_samples": 10,
+      "quaternion_wxyz": [
+        0.022977337837215957,
+        0.017488385537770573,
+        0.9763157644855875,
+        -0.2144148463472611
+      ],
+      "note": "Static scene camera. Camera-to-camera from stereo_20261011_162542.json, anchored to the robot by anchor_touch_20261011.json (10 correspondences, 9.09 mm rms). 'validated' stays false until a distance measured through this rig has been checked against a ruler."
+    },
+    "low_scene": {
+      "rigid_to": "base",
+      "matrix_4x4_row_major": [
+        [
+          -0.9994492659792389,
+          0.02624686423513735,
+          -0.02030435547814355,
+          0.03449142291468723
+        ],
+        [
+          0.017189961988443424,
+          -0.11387153663943636,
+          -0.9933467563495689,
+          0.27907373847326195
+        ],
+        [
+          -0.028384325611090732,
+          -0.9931487175953033,
+          0.11335764111169491,
+          0.07924229119557957
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "provenance": "calibrated:scene_extrinsics_20261011_203325",
+      "validated": false,
+      "rms_error": 9.093454649386553,
+      "rms_error_units": "mm (robot-vs-camera anchor residual)",
+      "n_samples": 10,
+      "quaternion_wxyz": [
+        0.0030347361095967454,
+        0.01631433072870759,
+        0.6656237841731821,
+        -0.7461029492855478
+      ],
+      "note": "Static scene camera. Camera-to-camera from stereo_20261011_162542.json, anchored to the robot by anchor_touch_20261011.json (10 correspondences, 9.09 mm rms). 'validated' stays false until a distance measured through this rig has been checked against a ruler."
+    },
+    "right_wrist": {
+      "rigid_to": "right_gripper_base",
+      "matrix_4x4_row_major": [
+        [
+          0.9997204853901855,
+          -0.02093389818437424,
+          -0.010987401786495916,
+          -0.007093199256581974
+        ],
+        [
+          0.02362937942083614,
+          0.8694517967725056,
+          0.49345235384710406,
+          -0.10382901017112085
+        ],
+        [
+          -0.000776865109144778,
+          -0.49357405219061884,
+          0.8697034273157341,
+          -0.009401356576510337
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "provenance": "calibrated:wrist_mount_from_scene_20261014_121316",
+      "validated": false,
+      "rms_error": 8.464403149058718,
+      "rms_error_units": "px, held-out wrist silhouette",
+      "n_samples": 199,
+      "note": "Fitted so the wrist silhouette matches top+low cube poses (episodes 0-4 of 20261011_185229); held-out centre offset 25.0 -> 11.9 px. See data/handeye/wrist_mount_from_scene_20261014_121316.json."
+    }
+  }
 }

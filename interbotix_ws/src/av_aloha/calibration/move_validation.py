@@ -136,7 +136,11 @@ class MotionSession:
         self.joint_idx = self.frames.joint_indices(arm)
         self.ee_link = self.frames.ee_link(arm)
         self.robots: Dict[str, Any] = {}
-        self.waist_shift = 0.0
+        ## The middle waist's physical re-clock: the coupled IK and the
+        ## bridge both need it, or the middle arm they collision-check
+        ## against is the one turned 180 degrees about its waist.
+        from arm_config import middle_waist_reclock
+        self.waist_shift = middle_waist_reclock()
 
         if not dry_run:
             self._connect()

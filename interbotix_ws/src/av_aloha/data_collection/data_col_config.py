@@ -29,6 +29,10 @@ TASKS = {
     7: "active_vision_data_collection",  # IK weights and costs exploration with all 3 arms
     8: "transfer_flower_v2", # pick and place blue flower block on target with improved code (sum26)
     9: "shape_sorter", # flower, triangle, cube insertion into box with improved code (sum26)
+    10: "charuco_board_calibration", # wrist-camera hand-eye views of a fixed ChArUco board (fall26)
+    11: "pick", # RoboCode: pick up the tagged cube and hold it lifted at a target (fall26)
+    12: "push", # RoboCode: push the tagged cube to a measured goal region (fall26)
+    13: "pick_place", # RoboCode: pick the tagged cube from one grid cell and place it on another (fall26)
 }
 
 # Defines which arms are active in each mode, and the corresponding action layout.

@@ -34,10 +34,26 @@ CAMERA_SERIALS = {
     "low_scene": "230322271312",
 }
 
-# RealSense colour-stream settings
+# RealSense colour-stream settings (the default for any camera not listed below)
 RS_COLOR_WIDTH = 640
 RS_COLOR_HEIGHT = 480
 RS_COLOR_FPS = 60
+
+## Per-camera colour stream (width, height, fps).  RoboCode's tag-cube tracking uses these three
+## cameras at 1280x720: a 25 mm tag is ~2x larger in pixels, which took single-tag distance
+## errors from ~20 mm to ~2 mm on the left camera.  The D405 delivers 1280x720 at up to 30 fps.
+## Data collection and RoboCode rollout read the SAME table, so recorded and live images match.
+## (Depth, where enabled, uses the same size.)
+RS_STREAM_PROFILES = {
+    "low_scene": (1280, 720, 30),
+    "left_wrist": (1280, 720, 30),
+    "right_wrist": (1280, 720, 30),
+}
+
+
+def stream_profile(name):
+    """(width, height, fps) of a RealSense camera's colour stream."""
+    return RS_STREAM_PROFILES.get(name, (RS_COLOR_WIDTH, RS_COLOR_HEIGHT, RS_COLOR_FPS))
 
 # Factory intrinsics of every RealSense camera used for undistortion
 CAMERA_INTRINSICS = {}
@@ -59,6 +75,24 @@ FRAME_HISTORY_LEN = int(os.environ.get("GIAVA_FRAME_HISTORY", "8"))
 ## {camera: deque[(timestamp_s, frame, frame_number)]}.  Written by the
 ## capture workers under the caller's frame_lock, same as latest_frames.
 FRAME_HISTORY = {}
+
+
+## Cameras that also stream depth, aligned to colour (same RealSense frame
+## set).  data_collection fills this from --wrist-depth before setup_cameras;
+## empty means colour only, exactly as before.
+DEPTH_CAMERAS = set()
+DEPTH_SCALE = {}        # camera -> metres per raw depth unit
+DEPTH_HISTORY = {}      # camera -> deque of (colour timestamp, uint16 depth)
+
+
+def depth_at(name, timestamp):
+    """Depth captured with the colour frame stamped `timestamp`, or None.
+    CALL UNDER frame_lock, with the timestamp select_synchronized_frames (or
+    latest_timestamps) chose for that camera's colour frame."""
+    for ts, depth in reversed(DEPTH_HISTORY.get(name, ())):
+        if ts == timestamp:
+            return depth
+    return None
 
 
 def _record_history(name, timestamp, frame, frame_number=None):
@@ -201,7 +235,10 @@ def save_camera_intrinsics(path):
         "source": "realsense_factory",
         "recorded": _time.strftime("%Y-%m-%d %H:%M:%S"),
         "color_stream": {"width": RS_COLOR_WIDTH, "height": RS_COLOR_HEIGHT,
-                         "fps": RS_COLOR_FPS, "format": "rgb8"},
+                         "fps": RS_COLOR_FPS, "format": "rgb8",
+                         "note": "default only; per-camera streams in color_streams and each camera's width/height/fps"},
+        "color_streams": {n: {"width": w, "height": h, "fps": f, "format": "rgb8"}
+                          for n, (w, h, f) in ((n, stream_profile(n)) for n in CAMERA_INTRINSICS)},
         "cameras": CAMERA_INTRINSICS,
         "note": (
             "Factory intrinsics read from each device at session start. "
@@ -624,6 +661,28 @@ def setup_oak_stereo():
     time.sleep(0.5)
     return oak_pipeline, q_left, q_right
 
+def _start_realsense(rs_pipeline, serial, name, want_depth):
+    """Start colour (+ aligned depth if asked).  Returns (profile or None,
+    depth_on, last error).  Depth must never cost the colour stream the
+    dataset needs, so a failed colour+depth start retries colour only."""
+    error = None
+    width, height, fps = stream_profile(name)
+    for depth in ([True, False] if want_depth else [False]):
+        config = rs.config()
+        config.enable_device(serial)
+        config.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
+        if depth:
+            config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+        try:
+            return rs_pipeline.start(config), depth, None
+        except RuntimeError as exc:
+            error = exc
+            if depth:
+                print(f"[RealSense] '{name}': colour+depth failed to start "
+                      f"({exc}); retrying COLOUR ONLY -- no depth this session.")
+    return None, False, error
+
+
 def setup_realsense_cameras(active_cameras, camera_shutdown, frame_lock, latest_frames, latest_timestamps):
     if rs is None:
         raise ImportError("pyrealsense2 is required for RealSense cameras.")
@@ -636,19 +695,15 @@ def setup_realsense_cameras(active_cameras, camera_shutdown, frame_lock, latest_
         serial = CAMERA_SERIALS[name]
 
         rs_pipeline = rs.pipeline()
-        config = rs.config()
 
-        config.enable_device(serial)
-        config.enable_stream(rs.stream.color, RS_COLOR_WIDTH, RS_COLOR_HEIGHT,
-                             rs.format.rgb8, RS_COLOR_FPS)
-
-        try:
-            profile = rs_pipeline.start(config)
-        except RuntimeError as e:
+        profile, want_depth, e = _start_realsense(rs_pipeline, serial, name,
+                                                  name in DEPTH_CAMERAS)
+        if profile is None:
             print("=" * 60)
             print(f"[RealSense] '{name}' (serial {serial}) failed to start: {e}")
             print("  'Couldn't resolve requests' usually means the camera is")
-            print("  on a USB2 port/cable (640x480 rgb8 @60fps needs USB3).")
+            print(f"  on a USB2 port/cable ({'x'.join(map(str, stream_profile(name)[:2]))} rgb8 "
+                  f"@{stream_profile(name)[2]}fps needs USB3).")
             print("  Check: lsusb -t   (the camera's bus must say 5000M)")
             print(f"[RealSense] Continuing WITHOUT '{name}' — its dataset")
             print("  frames will be missing until reconnected properly.")
@@ -678,7 +733,7 @@ def setup_realsense_cameras(active_cameras, camera_shutdown, frame_lock, latest_
         try:
             CAMERA_INTRINSICS[name] = intrinsics_to_dict(
                 color_profile.get_intrinsics(), serial=serial, name=name,
-                fps=RS_COLOR_FPS)
+                fps=stream_profile(name)[2])
             i = CAMERA_INTRINSICS[name]
             _info(f"[RealSense] '{name}' intrinsics: "
                   f"{i['width']}x{i['height']} "
@@ -690,11 +745,23 @@ def setup_realsense_cameras(active_cameras, camera_shutdown, frame_lock, latest_
 
         rs_pipelines[name] = rs_pipeline
 
+        align = None
+        if want_depth:
+            try:
+                DEPTH_SCALE[name] = float(
+                    profile.get_device().first_depth_sensor().get_depth_scale())
+                align = rs.align(rs.stream.color)
+                print(f"[RealSense] '{name}': depth ON, aligned to colour, "
+                      f"{DEPTH_SCALE[name] * 1e3:.3f} mm per unit")
+            except Exception as exc:
+                print(f"[RealSense] '{name}': depth unavailable ({exc}); colour only")
+
         ## Registered in CAMERA_WORKERS (defined below) so shutdown can join
         ## it before this pipeline is stopped -- see join_camera_workers.
         _rs_t = threading.Thread(
             target=camera_worker,
-            args=(name, rs_pipeline, camera_shutdown, frame_lock, latest_frames, latest_timestamps),
+            args=(name, rs_pipeline, camera_shutdown, frame_lock, latest_frames, latest_timestamps,
+                  align),
             daemon=True,
             name=f"cam-{name}",
         )
@@ -1013,11 +1080,14 @@ def oak_worker(cameras, headset, camera_shutdown, frame_lock, latest_frames, lat
                 right_send = cv2.resize(right_send, sz, interpolation=cv2.INTER_AREA)
             headset.send_images(left_send, right_send)
 
-def camera_worker(name, rs_pipeline, camera_shutdown, frame_lock, latest_frames, latest_timestamps):
+def camera_worker(name, rs_pipeline, camera_shutdown, frame_lock, latest_frames, latest_timestamps,
+                  align=None):
 
     while not camera_shutdown.is_set():
         try:
             frames = rs_pipeline.wait_for_frames()
+            if align is not None:
+                frames = align.process(frames)
             color_frame = frames.get_color_frame()
         except Exception as e:
             print(f"Warning: Waiting for camera frames failed: {e}")
@@ -1044,10 +1114,22 @@ def camera_worker(name, rs_pipeline, camera_shutdown, frame_lock, latest_frames,
         except Exception:
             frame_number = None
 
+        depth = None
+        if align is not None:
+            depth_frame = frames.get_depth_frame()
+            if depth_frame:
+                depth = np.asanyarray(depth_frame.get_data()).copy()
+
         with frame_lock:
             latest_frames[name] = color
             latest_timestamps[name] = color_ts
             _record_history(name, color_ts, color, frame_number)
+            if depth is not None:
+                from collections import deque
+                h = DEPTH_HISTORY.get(name)
+                if h is None:
+                    h = DEPTH_HISTORY[name] = deque(maxlen=FRAME_HISTORY_LEN)
+                h.append((color_ts, depth))
 
 ## Previously zoomed the top camera to crop out background distractors.
 ## Not used anymore.

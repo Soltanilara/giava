@@ -21,6 +21,7 @@ OPTIONS
     --mode left|right|middle|bimanual|av      which arms are live (default: ask)
     --camera-source head|left|right           what drives the camera arm (head)
     --cameras oak|none                        OAK stereo -> headset (default oak)
+    --quit-pose NAME                          where 'q' parks the arms (default rest)
     --capture-dir PATH                        where 's' writes pairs
     --board COLSxROWS                         checkerboard INNER corners (9x6)
     --square METRES                           checkerboard square side (0.02267)
@@ -410,6 +411,10 @@ def main():
                                   default=CAM_SOURCE)).strip().lower()
     cameras_opt = str(_take_option("cameras", default="oak")).strip().lower()
     capture_dir = _take_option("capture-dir", default=None)
+    ## --quit-pose: where 'q' parks the arms (as in data_collection.py; default rest).  It used to
+    ## fall through to reset_arms' DEFAULT_RESET_POSE ('forward'), which leaves the middle (camera)
+    ## arm raised.
+    quit_pose = str(_take_option("quit-pose", default="rest")).strip().lower()
     board_opt = str(_take_option("board", default="9x6")).strip().lower()
     ## Needed by the live `cal` command, which runs the real calibrator.
     ##
@@ -464,6 +469,9 @@ def main():
     if mode not in ARM_MODES:
         raise SystemExit(f"--mode must be one of {sorted(ARM_MODES)}, got '{mode}'")
     arm_names = ARM_MODES[mode]
+    _no_quit_pose = [a for a in arm_names if quit_pose not in POSES[a]]
+    if _no_quit_pose:
+        raise SystemExit(f"--quit-pose={quit_pose!r} is not a pose of {_no_quit_pose}")
     print(f"\nMode: {mode}  ({', '.join(arm_names)})")
 
     ## The button that drives the camera arm.  With a controller source it is
@@ -864,7 +872,8 @@ def main():
             stop_teleop_session(teleop_state)
             camera_shutdown.set()
             try:
-                reset_arms(robots)
+                print(f"[shutdown] parking {', '.join(robots)} at '{quit_pose}'")
+                reset_arms(robots, quit_pose)
             except Exception as exc:
                 print(f"[shutdown] could not park the arms: {exc}")
             ## setup_cameras returns {"oak": (pipeline, q_left, q_right),

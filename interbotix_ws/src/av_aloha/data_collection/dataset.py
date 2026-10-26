@@ -715,9 +715,14 @@ def add_camera_features(features, active_cameras):
 
     for camera in active_cameras:
 
+        try:
+            from camera_manager import stream_profile
+        except ImportError:                              # imported as a package
+            from .camera_manager import stream_profile
+        width, height = ((640, 480) if camera.startswith("oak") else stream_profile(camera)[:2])
         features[f"observation.images.{camera}"] = {
             "dtype": "video",
-            "shape": (480, 640, 3),
+            "shape": (height, width, 3),
             "names": ["height", "width", "channel"],
         }
 
@@ -873,7 +878,7 @@ def resolve_resume_run(task_name, run):
     """Absolute path of the run to append to.  `run` is a timestamp directory
     name or 'latest'.  Raises rather than guessing: appending to the wrong run
     silently mixes two sessions' episodes into one dataset."""
-    task_dir = Path(DATASET_ROOT) / task_name
+    task_dir = Path(DATASET_ROOT) / os.environ.get("GIAVA_DATASET_TASK_ALIAS", task_name)
     if run == "latest":
         runs = sorted(d for d in task_dir.glob("*/") if (d / "meta.json").exists())
         if not runs:
@@ -896,6 +901,7 @@ def resolve_resume_run(task_name, run):
 def create_dataset(task_name, mode, active_cameras, control_dt,
                    resume_run=None):
     repo_id = f"deviamar/{task_name}"
+    storage_name = os.environ.get("GIAVA_DATASET_TASK_ALIAS", task_name)
 
     if resume_run is not None:
         ## APPEND to an existing run.  Every frame of a LeRobot dataset shares
@@ -904,9 +910,9 @@ def create_dataset(task_name, mode, active_cameras, control_dt,
         ## cannot be loaded beside.  Check before opening anything.
         dataset_root = Path(resume_run)
         prev = json.loads((dataset_root / "meta.json").read_text())
-        want = {"mode": mode, "active_cameras": list(active_cameras),
+        want = {"task": task_name, "mode": mode, "active_cameras": list(active_cameras),
                 "fps": round(1.0 / control_dt)}
-        got = {"mode": prev.get("mode"),
+        got = {"task": prev.get("task"), "mode": prev.get("mode"),
                "active_cameras": list(prev.get("active_cameras") or []),
                "fps": prev.get("fps")}
         if got != want:
@@ -932,11 +938,11 @@ def create_dataset(task_name, mode, active_cameras, control_dt,
 
     dataset_root = (
         Path(DATASET_ROOT)
-        / task_name
+        / storage_name
         / run_name
     )
 
-    _check_fps_against_previous_runs(Path(DATASET_ROOT) / task_name,
+    _check_fps_against_previous_runs(Path(DATASET_ROOT) / storage_name,
                                      round(1.0 / control_dt))
 
     features = build_dataset_features(mode, active_cameras)

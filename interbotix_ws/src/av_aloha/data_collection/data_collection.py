@@ -124,7 +124,11 @@ from camera_manager import (
     setup_cameras,
     get_active_cameras,
     join_camera_workers,
+    DEPTH_CAMERAS,
+    DEPTH_SCALE,
+    depth_at,
 )
+import wrist_depth
 from robot_control import (
     apply_profile_limits,
     create_and_configure_robots,
@@ -390,7 +394,8 @@ def shutdown_cameras(pipelines):
 
 def safe_shutdown(robots, pipelines, dataset, episode_saver,
                   collecting_episode, dataset_root, episode_idx,
-                  quit_pose=None, hold=False, preview=None):
+                  quit_pose=None, hold=False, preview=None,
+                  robocode_processor=None, robocode_calibration=None):
     """Minimal safe shutdown helper to avoid undefined-symbol crashes.
 
     hold=True ('qh') leaves the arms exactly where they are, torque on, so the
@@ -410,7 +415,11 @@ def safe_shutdown(robots, pipelines, dataset, episode_saver,
         ## ended.  The verdict is unknown by definition here.
         if dataset is not None and (collecting_episode
                                     or dataset.has_pending_frames()):
-            episode_saver.save_episode_async("unknown")
+            _exit_idx = episode_saver.save_episode_async("unknown")
+            if robocode_processor is not None:
+                robocode_processor.commit_episode(_exit_idx)
+            if wrist_depth.RECORDER is not None:
+                wrist_depth.RECORDER.finalize(_exit_idx)
             collecting_episode = False
     except Exception:
         pass
@@ -421,6 +430,11 @@ def safe_shutdown(robots, pipelines, dataset, episode_saver,
         ## DISK CANNOT BE LOADED BACK -- quit with 'q', never Ctrl-C.
         if episode_saver is not None:
             episode_saver.close()
+    except Exception:
+        pass
+    try:
+        if wrist_depth.RECORDER is not None:
+            wrist_depth.RECORDER.close()       # flush depth still queued
     except Exception:
         pass
 
@@ -456,6 +470,22 @@ def safe_shutdown(robots, pipelines, dataset, episode_saver,
     ## rethrown" and a core dump -- after finalize(), so the data survives, but
     ## it hides real crashes and leaves the cameras wedged for the next run.
     shutdown_cameras(pipelines)
+
+    ## Online vision is intentionally drained only AFTER the arms have parked
+    ## and cameras are down.  A slow tag fit must never delay a robot safety
+    ## action.  Final packaging starts only after LeRobot finalize above made
+    ## parquet/video metadata loadable.
+    if robocode_processor is not None:
+        try:
+            robocode_processor.close()
+            from real_robot.robocode_real.process_data.online import package_finalized_run
+            code = package_finalized_run(dataset_root, robocode_calibration)
+            if code:
+                print(f"[robocode] packaging FAILED with exit code {code}; "
+                      f"the finalized source run is unchanged")
+        except Exception as exc:
+            print(f"[robocode] online processor/package failed: {exc}; "
+                  f"the finalized source run is unchanged")
 
     return episode_idx, True
 
@@ -528,6 +558,13 @@ def main():
     ## as --replicate: ~10 Hz, only while not recording, above the headset
     ## guard so it shows while the operator is at the table.
     _place_grid = _take_option("place-grid", default=None) is not None
+    ## --wrist-depth on: also record right_wrist DEPTH, aligned to its colour
+    ## and stored losslessly beside the run (see wrist_depth.py).  Off by
+    ## default; --wrist-depth-every N keeps every Nth recorded frame.
+    _wrist_depth = str(_take_option(
+        "wrist-depth", default=os.environ.get("GIAVA_WRIST_DEPTH", "off"))
+        ).strip().lower() in ("on", "1", "true", "yes")
+    _wrist_depth_every = int(_take_option("wrist-depth-every", default="3"))
     task_ctx = {"task": task_name, "target": None, "saved": {},
                 "goal": int(_goal) if _goal else None,
                 "perms": [], "round": 0, "slot": 0, "cycle": not _no_cycle}
@@ -574,6 +611,85 @@ def main():
         raise SystemExit(
             f"--mode must be one of {sorted(ARM_MODES)}, got '{mode}'")
 
+    _robocode_sel = str(_take_option(
+        "robocode-process", None,
+        os.environ.get("GIAVA_ROBOCODE_PROCESS", "off"))).strip().lower()
+    if _robocode_sel not in ("0", "off", "no", "false", "1", "on", "yes", "true"):
+        raise SystemExit(f"--robocode-process must be on|off, got {_robocode_sel!r}")
+    _robocode_on = _robocode_sel in ("1", "on", "yes", "true")
+    ## --count-failed on|off: does an 'sf' episode count toward --episodes (and advance the target
+    ## order)?  Either way it is saved and labelled 'failure' in episode_outcomes.jsonl.  RoboCode
+    ## sessions default to off -- RoboCode processing leaves failures out of training, so the goal
+    ## should count successes; every other session keeps the old behaviour (on).
+    _count_failed_sel = str(_take_option("count-failed", None, "off" if _robocode_on else "on")).strip().lower()
+    if _count_failed_sel not in ("0", "off", "no", "false", "1", "on", "yes", "true"):
+        raise SystemExit(f"--count-failed must be on|off, got {_count_failed_sel!r}")
+    task_ctx["count_failed"] = _count_failed_sel in ("1", "on", "yes", "true")
+    task_ctx["failed"] = {}
+    if not task_ctx["count_failed"]:
+        print("[collection] 'sf' episodes are saved and labelled failure but do NOT count toward "
+              "--episodes (--count-failed on to count them)")
+    _project_root = Path(__file__).resolve().parents[6]
+    _default_robocode_cal = (_project_root / "real_robot/robocode_real/config/"
+                             "calibration/pick_tag_calibration.json")
+    _robocode_calibration = Path(_take_option(
+        "robocode-calibration", None,
+        os.environ.get("GIAVA_ROBOCODE_CALIBRATION", str(_default_robocode_cal))
+    )).expanduser().resolve()
+    _left_mount_strict = True            # see below: off when the calibration does not use left_wrist
+    _left_pose_file = None               # set below from the RoboCode calibration
+    if _robocode_on:
+        ## The left arm is RoboCode's static camera mount: a mode that drives it would move the
+        ## camera, and a session started with it away from robocode_static records unusable
+        ## left-camera poses (push 20261018_224127).  Checked here, before any arm moves.
+        if "left" in ARM_MODES[mode]:
+            raise SystemExit(f"--robocode-process on needs a mode that leaves the left arm alone "
+                             f"(the left_wrist camera mount); --mode {mode} drives it")
+        if str(_project_root) not in sys.path:
+            sys.path.insert(0, str(_project_root))
+        from real_robot.robocode_real.adapter.environment import left_mount as _left_mount
+        import subprocess as _subprocess
+        ## Does this calibration track the cube with the left_wrist camera?  Only then does the
+        ## left arm's exact pose matter (that camera's extrinsics were calibrated at robocode_static;
+        ## 0.009 rad is ~5 mm at the cube).  Calibrations that exclude left_wrist (the low + right
+        ## ones) never use its images, so the left arm is simply parked at LEFT_PARK_POSE for a
+        ## consistent scene, with no tolerance check.
+        from real_robot.robocode_real.process_data.calibration import load_calibration as _load_rc_cal
+        _rc_cfg = _load_rc_cal(_robocode_calibration)[0]
+        _left_mount_strict = ("left_wrist" in _rc_cfg.get("cameras", [])
+                              and "left_wrist" not in (_rc_cfg["vision_calibration"].get("excluded_cameras") or []))
+        LEFT_PARK_POSE = "lcam_calib"
+        if not _left_mount_strict:
+            print(f"[robocode] {_robocode_calibration.name} does not use the left_wrist camera: parking the left "
+                  f"arm at '{LEFT_PARK_POSE}' (no pose check)", flush=True)
+            _moved = _subprocess.run([sys.executable, str(Path(__file__).with_name("move_arms.py")),
+                                      "--mode", "left", "--pose", LEFT_PARK_POSE], check=False)
+            if _moved.returncode != 0:
+                raise SystemExit(f"[robocode] move_arms.py --mode left --pose {LEFT_PARK_POSE} exited with "
+                                 f"{_moved.returncode}; session not started")
+            _lm = _left_mount.check()
+            print(f"[robocode] left arm parked ({'; '.join(_lm['messages'])}; informational only)", flush=True)
+        ## The left-arm reference this calibration declares (left_lcam_pose.json for the lcam
+        ## calibrations; robocode_static's left_static_pose.json otherwise) and its named pose.
+        from real_robot.robocode_real.adapter.environment.left_static import pose_file_for as _pose_file_for
+        _left_pose_file = _pose_file_for(_rc_cfg)
+        _left_pose_name = json.loads(Path(_left_pose_file).read_text()).get("giava_named_pose", "robocode_static")
+        _lm = _left_mount.check(path=_left_pose_file) if _left_mount_strict else {"ok": True}
+        if _left_mount_strict and not _lm["ok"] and _lm.get("joint_error_rad") is not None:
+            ## The pose is known: move the left arm there with the standard tool (move_arms.py: same
+            ## ramp as running it by hand, and it refuses if a control loop is driving the arm), then
+            ## check again.  Nothing here has created robots or commanded an arm yet.
+            print(f"[robocode] left arm is {_lm['joint_error_rad']:.3f} rad from {_left_pose_name}; "
+                  f"moving it there (move_arms.py --mode left --pose {_left_pose_name})", flush=True)
+            _moved = _subprocess.run([sys.executable, str(Path(__file__).with_name("move_arms.py")),
+                                      "--mode", "left", "--pose", _left_pose_name], check=False)
+            if _moved.returncode != 0:
+                print(f"[robocode] move_arms.py exited with {_moved.returncode}", flush=True)
+            _lm = _left_mount.check(path=_left_pose_file)
+        if _left_mount_strict:
+            print(_left_mount.banner(_lm, "session not started"))
+            if not _lm["ok"]:
+                raise SystemExit(f"[robocode] left arm is not at {_left_pose_name}; fix it, then start again")
     ## --start-pose / --quit-pose: which named pose the arms park at when the
     ## session starts (and on the 'i' re-park key), and which they end at.
     ##
@@ -594,11 +710,22 @@ def main():
     quit_pose = str(_take_option("quit-pose", default="rest")).strip().lower()
     ## Where the arms this mode does NOT drive are assumed to be parked; see
     ## the q vector built below.  Validated against every inactive arm.
+    ## One name for every inactive arm ('rest'), or per arm ('left=lcam_calib,middle=far_scene';
+    ## arms not named stay at 'rest').
     inactive_pose = str(_take_option("inactive-pose", default="rest")).strip().lower()
+    if "=" in inactive_pose:
+        _inactive_poses = {"left": "rest", "right": "rest", "middle": "rest"}
+        for _part in inactive_pose.split(","):
+            _arm, _, _pose = _part.partition("=")
+            if _arm.strip() not in _inactive_poses:
+                raise SystemExit(f"--inactive-pose: unknown arm {_arm.strip()!r} in {inactive_pose!r}")
+            _inactive_poses[_arm.strip()] = _pose.strip()
+    else:
+        _inactive_poses = {"left": inactive_pose, "right": inactive_pose, "middle": inactive_pose}
     for _a in ("left", "right", "middle"):
-        if _a not in ARM_MODES[mode] and inactive_pose not in POSES[_a]:
+        if _a not in ARM_MODES[mode] and _inactive_poses[_a] not in POSES[_a]:
             raise SystemExit(
-                f"--inactive-pose={inactive_pose!r} is not a pose {_a} has. "
+                f"--inactive-pose: {_inactive_poses[_a]!r} is not a pose {_a} has. "
                 f"Available for {_a}: {sorted(POSES[_a])}")
 
     if quit_pose not in _pose_names:
@@ -630,6 +757,14 @@ def main():
         top_active="top" in _scene_cams,
         low_active="low" in _scene_cams,
     )
+    ## --headset-oak on: stream the OAK to the headset WITHOUT recording it and without driving the
+    ## middle arm it is mounted on (useful with --mode right: the OAK otherwise only opens when the
+    ## middle arm is in the mode).  Park the middle arm where it should look before the session.
+    _headset_oak_sel = str(_take_option("headset-oak", None,
+                                        os.environ.get("GIAVA_HEADSET_OAK", "off"))).strip().lower()
+    if _headset_oak_sel not in ("0", "off", "no", "false", "1", "on", "yes", "true"):
+        raise SystemExit(f"--headset-oak must be on|off, got {_headset_oak_sel!r}")
+    _headset_oak = _headset_oak_sel in ("1", "on", "yes", "true")
     ## Said out loud every session.  Which cameras a dataset contains is not
     ## recoverable from the frames by anyone who did not record it, and the
     ## default changing under a run is exactly the kind of thing that gets
@@ -757,6 +892,13 @@ def main():
     # camera pipelines
     # determine active cameras (use camera manager helper if present; fallback to configured serials)
     active_cameras = get_active_cameras(mode, camera_config)
+    ## RoboCode uses left_wrist as a STATIC calibrated camera.  Camera
+    ## acquisition must not force the left arm into the teleoperation mode:
+    ## opening a camera and commanding an arm are separate responsibilities.
+    if _robocode_on and "left_wrist" not in active_cameras:
+        active_cameras.insert(0, "left_wrist")
+        print("[robocode] adding static left_wrist camera; left arm is NOT "
+              "added to the active/commanded arms")
 
     print(f"active cam: {active_cameras}")
 
@@ -767,8 +909,20 @@ def main():
     # setup cameras (headset passed so the OAK worker streams the stereo
     # feed to the VR display while also filling latest_frames for the dataset)
     _phase("headset transport")
+    if _wrist_depth:
+        if "right_wrist" in active_cameras:
+            DEPTH_CAMERAS.add("right_wrist")
+        else:
+            print("[depth] --wrist-depth on, but right_wrist is not an active "
+                  "camera in this mode; no depth recorded")
+    ## Cameras OPENED: the recorded set, plus the OAK for the headset only under --headset-oak.
+    ## Recording, sync and the dataset schema keep using active_cameras, so the OAK is not recorded.
+    _opened_cameras = list(active_cameras)
+    if _headset_oak and not any(c.startswith("oak") for c in active_cameras):
+        _opened_cameras += ["oak_left", "oak_right"]
+        print("[cameras] OAK opened for the HEADSET ONLY (not recorded; the middle arm is not driven)")
     pipelines = setup_cameras(
-        active_cameras,
+        _opened_cameras,
         camera_shutdown,
         frame_lock,
         latest_frames,
@@ -995,10 +1149,10 @@ def main():
         n = ARM_CONFIG[arm_name]["num_joints"]
         _idx = [robot.joints.actuated_names.index(j)
                 for j in ARM_CONFIG[arm_name]["joint_names"]]
-        q[_idx] = np.asarray(get_pose(arm_name, inactive_pose), dtype=float)[:n]
+        q[_idx] = np.asarray(get_pose(arm_name, _inactive_poses[arm_name]), dtype=float)[:n]
     if _inactive:
-        print(f"[gate] inactive arm(s) {_inactive} assumed at "
-              f"'{inactive_pose}' for collision checking "
+        print(f"[gate] inactive arm(s) assumed at "
+              f"{ {a: _inactive_poses[a] for a in _inactive} } for collision checking "
               f"(--inactive-pose to change). THEY ARE NOT SENSED -- if one is "
               f"parked elsewhere, the gate is checking the wrong geometry.")
 
@@ -1066,6 +1220,10 @@ def main():
             f"see oak_preview.py\n"
             f"         [--scene-cams none|top|low|top,low] scene cameras "
             f"(default none)\n"
+            f"         [--robocode-process on|off] [--robocode-calibration JSON] "
+            f"online tag pose + post-finalize packaging\n"
+            f"         [--wrist-depth on|off] [--wrist-depth-every N]  right_wrist "
+            f"depth, lossless, see wrist_depth.py\n"
             f"         [--fovea on|off] [--coarse-scale F] [--fovea-scale F]\n"
             f"         [--policy CKPT] [--policy-n-action-steps N]  human-gated "
             f"DAgger, see policy_driver.py\n"
@@ -1130,6 +1288,15 @@ def main():
               f"({len(CAMERA_INTRINSICS)} camera(s))")
     except Exception as exc:
         print(f"[calib] could not save camera intrinsics: {exc}")
+    if _wrist_depth and "right_wrist" in DEPTH_SCALE:
+        wrist_depth.RECORDER = wrist_depth.DepthRecorder(
+            dataset_root, "right_wrist", every=_wrist_depth_every,
+            depth_scale=DEPTH_SCALE["right_wrist"],
+            intrinsics=CAMERA_INTRINSICS.get("right_wrist"))
+        print(f"[depth] right_wrist depth -> {wrist_depth.RECORDER.root} "
+              f"(every {_wrist_depth_every} frame(s))")
+    elif _wrist_depth:
+        print("[depth] right_wrist depth did not start; recording COLOUR ONLY")
 
     ## The RESOLVED config travels with the dataset, same reasoning as the
     ## intrinsics above: control rate, scales, clamps and every GIAVA_* env
@@ -1142,6 +1309,15 @@ def main():
               ## meta/robustness.jsonl, because the 'i' keys can change it
               ## between episodes.
               "available_poses": _pose_names}
+    _extra["robocode_online"] = {
+        "requested": _robocode_on,
+        "calibration": str(_robocode_calibration) if _robocode_on else None,
+        "cameras": ["low_scene", "left_wrist"] if _robocode_on else [],
+        "left_wrist_assumption": ("static at robocode_static; joints checked before the arms move, "
+                                  "joints + camera view before every episode (episodes blocked on "
+                                  "failure), log in robocode_online/left_mount_checks.jsonl"
+                                  if _robocode_on else None),
+    }
     if tube_filters is not None:
         from tube_mpc_hook import stats_summary as _tube_summary
         _extra["tube_mpc"] = {_a: _tube_summary(_f) for _a, _f in tube_filters.items()}
@@ -1155,6 +1331,72 @@ def main():
     ## episode does not block the control loop.
     episode_saver = BackgroundEpisodeSaver(dataset)
 
+    robocode_processor = None
+    if _robocode_on:
+        ## The calibration names the cameras its positioning uses (v1: low_scene + left_wrist;
+        ## v2: + right_wrist, posed by FK); every one must be streaming.
+        try:
+            required = set(json.loads(Path(_robocode_calibration).read_text())["cameras"])
+        except Exception as exc:
+            required = {"low_scene", "left_wrist"}
+            print(f"[robocode] could not read cameras from {_robocode_calibration}: {exc}")
+        missing = sorted(required - set(active_cameras))
+        if missing:
+            print("[robocode] ONLINE PROCESSING DISABLED: requires active "
+                  f"{sorted(required)}; "
+                f"missing {missing}. Enable low_scene with --scene-cams low, "
+                "then restart.")
+        else:
+            try:
+                if str(_project_root) not in sys.path:
+                    sys.path.insert(0, str(_project_root))
+                from real_robot.robocode_real.process_data.online import OnlineTagProcessor
+                robocode_processor = OnlineTagProcessor(
+                    dataset_root, _robocode_calibration, CAMERA_INTRINSICS)
+                print(f"[robocode] ONLINE tag processing enabled at 20 Hz -> "
+                      f"{Path(dataset_root) / 'robocode_online'}")
+                print("[robocode] REQUIRED: left arm stays at the static left_wrist "
+                      "calibration pose for the whole recording; joints and camera view are "
+                      "checked before every episode (an episode will not start if either fails)")
+                ## The joints were checked before the arms moved; now the camera view too.
+                for _ in range(50):
+                    with frame_lock:
+                        _left = latest_frames.get("left_wrist")
+                    if _left is not None:
+                        break
+                    time.sleep(.1)
+                _lm = _left_mount.check(left_image=_left)
+                _left_mount.log(dataset_root, _lm, event="session_start")
+                print(_left_mount.banner(_lm, "episodes"))
+            except Exception as exc:
+                print(f"[robocode] ONLINE PROCESSING DISABLED: {exc}. "
+                      "Source recording can continue unchanged; fix and restart "
+                      "before expecting automatic Stage-2 packaging.")
+
+    ## Before every RoboCode episode: left arm joints at robocode_static AND the left camera
+    ## looking where it was calibrated (left_mount.check).  A failure blocks the episode and
+    ## prints the commands that fix it; each check is logged with the episode it gated.
+    _lm_last = None
+
+    def _left_mount_ok_now():
+        nonlocal _lm_last
+        if not _left_mount_strict:
+            ## left_wrist unused by this calibration: record where the left arm is, never block
+            _lm_last = _left_mount.check()
+            _lm_last.update(ok=True, strict=False)
+            return True
+        with frame_lock:
+            _left = latest_frames.get("left_wrist")
+            _left = None if _left is None else _left.copy()
+        _lm_last = _left_mount.check(left_image=_left, path=_left_pose_file)
+        if _left is None:
+            _lm_last["ok"] = False
+            _lm_last["messages"].append("no left_wrist frame yet")
+        print(_left_mount.banner(_lm_last, "episode not started"))
+        if not _lm_last["ok"]:
+            _left_mount.log(dataset_root, _lm_last, event="episode_blocked")
+        return _lm_last["ok"]
+
     ## finalize() is what makes the recorded episodes LOADABLE -- without it
     ## the parquet footers are never written and nothing can read the dataset
     ## back, replay included.  It used to run only on the 'q' path, so any
@@ -1167,6 +1409,8 @@ def main():
     ## flushed everything.  Never for --resume, which appends to a real run.
     if _resume_run is None:
         atexit.register(remove_run_if_empty, dataset_root)
+    if robocode_processor is not None:
+        atexit.register(robocode_processor.close)
     atexit.register(episode_saver.close)
 
     # print(f"Dataset: {dataset}")
@@ -1641,11 +1885,17 @@ def main():
             try:
                 saved_idx = episode_saver.save_episode_async(
                     outcome, task_override=_task_override)
+                if robocode_processor is not None:
+                    robocode_processor.commit_episode(saved_idx)
             except Exception as exc:
                 print(f"\nNOTHING TO SAVE ({exc}) -- episode dropped.")
+                if wrist_depth.RECORDER is not None:
+                    wrist_depth.RECORDER.discard()
                 episode_stats = reset_episode_log(active_cameras, arm_names)
                 continue
             episode_idx = saved_idx
+            if wrist_depth.RECORDER is not None:
+                wrist_depth.RECORDER.finalize(saved_idx)
             log_episode_info(episode_idx, episode_stats)
             ## Tracking quality belongs WITH the episode: an episode recorded
             ## through a dozen controller discontinuities is a different kind
@@ -1709,10 +1959,16 @@ def main():
             ## than `--episode-idx` will replay.
             episode_idx = episode_saver.next_episode_index
             _tgt = task_ctx["target"] or task_name
-            task_ctx["saved"][_tgt] = task_ctx["saved"].get(_tgt, 0) + 1
-            _n = task_ctx["saved"][_tgt]
-            _progress = (f"  [{_n}/{task_ctx['goal']} {_tgt}]" if task_ctx["goal"]
-                         else f"  [{_n} {_tgt} this session]")
+            _counted = outcome == "success" or task_ctx.get("count_failed", True)
+            if _counted:
+                task_ctx["saved"][_tgt] = task_ctx["saved"].get(_tgt, 0) + 1
+            else:
+                task_ctx["failed"][_tgt] = task_ctx["failed"].get(_tgt, 0) + 1
+            _n = task_ctx["saved"].get(_tgt, 0)
+            _nf = task_ctx["failed"].get(_tgt, 0)
+            _failed_note = f", +{_nf} failed (not counted)" if _nf else ""
+            _progress = (f"  [{_n}/{task_ctx['goal']} {_tgt}{_failed_note}]" if task_ctx["goal"]
+                         else f"  [{_n} {_tgt} this session{_failed_note}]")
             print(f"\nepisode_{saved_idx:04d} HANDED TO WRITER ({outcome}) -- "
                   f"ready for episode_{episode_idx:04d}, press r{_progress}")
             if policy_driver is not None:
@@ -1721,7 +1977,8 @@ def main():
                     print(f"  [dagger] {_dagger_frames['human']}/{_tot} frames "
                           f"({_dagger_frames['human'] / _tot:.0%}) were YOUR "
                           f"correction; the rest the policy drove")
-            _advance_order()
+            if _counted:                         # a failure not counted: retry the same target
+                _advance_order()
             if _rep["dir"] is not None:
                 if _rep["i"] + 1 < len(_rep["eps"]):
                     _rep["i"] += 1
@@ -1750,6 +2007,10 @@ def main():
                 ## Cancels the in-flight streaming encode and drops the
                 ## buffer.  Episodes already saved are untouched.
                 episode_saver.discard_current_episode()
+                if robocode_processor is not None:
+                    robocode_processor.discard_episode(episode_idx)
+                if wrist_depth.RECORDER is not None:
+                    wrist_depth.RECORDER.discard()
                 ## Do NOT advance the index: clear_episode_buffer() reuses it,
                 ## so the next save really is this same episode number.
                 ## And KEEP the return value -- this used to set episode_stats
@@ -1765,6 +2026,8 @@ def main():
             if collecting_episode:
                 print("\nAlready recording episode. Press ss / sf to save or "
                       "d to discard.")
+            elif _robocode_on and not _left_mount_ok_now():
+                pass                                    # banner printed; episode not started
             else:
                 ## begin_episode() installs a private buffer and a private
                 ## encoder for this episode, so recording it overlaps with
@@ -1773,6 +2036,10 @@ def main():
                 ## GIAVA_MAX_PENDING_SAVES episodes behind, which is a memory
                 ## bound, not a correctness one -- see dataset.py.
                 episode_idx = episode_saver.begin_episode()
+                if _robocode_on:
+                    _left_mount.log(dataset_root, _lm_last, episode_idx)
+                if robocode_processor is not None:
+                    robocode_processor.begin_episode(episode_idx)
                 ## The scene the operator committed to IS the episode's
                 ## start; snapshot it now so this position can be replicated
                 ## later (by an evaluation or another correction pass).
@@ -1952,7 +2219,9 @@ def main():
             episode_idx, did_shutdown = safe_shutdown(
                 robots, pipelines, dataset, episode_saver, collecting_episode,
                 dataset_root, episode_idx, quit_pose=quit_pose,
-                hold=(key == "qh"), preview=preview)
+                hold=(key == "qh"), preview=preview,
+                robocode_processor=robocode_processor,
+                robocode_calibration=_robocode_calibration)
 
             if did_shutdown:
                 break
@@ -3106,6 +3375,13 @@ def main():
                         images[camera] = frame.copy()
                         camera_timestamps[camera] = ts
 
+            ## Depth from the SAME frame set as the colour image just chosen.
+            _wrist_depth_frame = None
+            if wrist_depth.RECORDER is not None and "right_wrist" in camera_timestamps:
+                with frame_lock:
+                    _wrist_depth_frame = depth_at("right_wrist",
+                                                  camera_timestamps["right_wrist"])
+
             if sync_info is not None and sync_info["spread_s"] is not None:
                 episode_stats.sync_spreads.append(sync_info["spread_s"])
 
@@ -3190,6 +3466,25 @@ def main():
                     episode_stats.dagger_policy_frames += 1
 
             dataset.add_frame(frame, task_ctx["task"])
+            if robocode_processor is not None:
+                try:
+                    _right = robot_states.get("right", {})
+                    robocode_processor.submit(
+                        episode_stats.frames_added, obs_ts, images,
+                        camera_timestamps,
+                        joints=_right.get("joints"),
+                        joint_velocities=_right.get("velocity"))
+                except Exception as exc:
+                    ## Online processing is auxiliary; the source recording
+                    ## remains authoritative and must keep running.
+                    robocode_processor.failures += 1
+                    if robocode_processor.failures <= 3:
+                        print(f"[robocode] enqueue failed: {exc}")
+            if wrist_depth.RECORDER is not None:
+                ## frames_added BEFORE the increment == this row's frame_index.
+                wrist_depth.RECORDER.add(episode_stats.frames_added,
+                                         camera_timestamps.get("right_wrist", obs_ts),
+                                         _wrist_depth_frame)
 
             episode_stats.frames_added += 1
 

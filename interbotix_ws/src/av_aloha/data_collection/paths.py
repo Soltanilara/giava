@@ -54,7 +54,10 @@ URDF_PATH = REPO_ROOT / _MARKER
 ## `filename="aloha_assets/*.stl"` resolves -- do not delete it.
 ASSETS_DIR = REPO_ROOT / "assets"
 SCRIPTS_DIR = Path(__file__).resolve().parent
-DATASET_ROOT = SCRIPTS_DIR / "dataset" / "lerobot"
+## A caller may redirect new runs without changing GIAVA's default location.
+DATASET_ROOT = (Path(os.environ["GIAVA_DATASET_ROOT"]).expanduser().resolve()
+                if os.environ.get("GIAVA_DATASET_ROOT")
+                else SCRIPTS_DIR / "dataset" / "lerobot")
 TUBE_MPC_CONFIG = REPO_ROOT / "tube_mpc" / "config.giava.yaml"
 PYROKI_EXAMPLES = REPO_ROOT / "pyroki" / "examples"
 ## The catkin workspace's generated python packages -- added to sys.path by the

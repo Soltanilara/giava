@@ -55,6 +55,12 @@ def parse_args():
         help="Move to lowered pose",
     )
 
+    group.add_argument(
+        "--pose",
+        default=None,
+        help="Move to any named pose in arm_config.POSES, e.g. --mode left --pose robocode_static",
+    )
+
     return parser.parse_args()
 
 def _abort_if_actively_driven(arm_names, window_s=0.5):
@@ -113,6 +119,8 @@ def main():
         pose_name = "rest"
     elif args.low:
         pose_name = "low"
+    elif args.pose:
+        pose_name = args.pose
 
     # print(f"Read pose name: {pose_name}")
 

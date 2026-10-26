@@ -92,6 +92,43 @@ def draw_origin(img, cam, T, length) -> None:
         cv2.line(img, o, tuple(int(v) for v in uv[k + 1]), col, 2)
 
 
+def fit_cube(rig, T_rb: np.ndarray, imgs: Dict[str, np.ndarray],
+             rois: Dict[str, np.ndarray], size, hues, sat_min: int,
+             val_min: int, period: float, init=None):
+    """One frame of the tracker: colour masks in each view, then the box fit.
+
+    `imgs` are BGR and keyed by camera, TOP CAMERA FIRST -- its view is the
+    one the top-face yaw is read from.  `rois` has the same keys.  Returns
+    (observations, result); result is None unless both views saw the cube.
+    Also used by calibration/cube_view.py, so the viewer and this script
+    measure the same way."""
+    names = list(imgs)
+    obs = {}
+    for n in names:
+        o = BF.observe(colour_mask(imgs[n], hues, sat_min, val_min), rois[n])
+        if o is not None:
+            obs[n] = o
+    if len(obs) < 2:
+        return obs, None
+    free = BF.fit_box(rig, T_rb, obs, size, init=init, yaw_period=period)
+    ## A warm start can get stuck if the cube was moved a lot between
+    ## frames; a bad fit triggers the full search.
+    if init is not None and max(free["rms_px"].values()) > 2.5:
+        free = BF.fit_box(rig, T_rb, obs, size, yaw_period=period)
+    ## Yaw from the top face's edge directions, then x, y refitted with
+    ## yaw held there.  The free fit's yaw is kept for comparison only:
+    ## at 640x480 the silhouettes barely constrain it.
+    top = names[0]
+    yaw, coh = BF.top_face_yaw(imgs[top], obs[top].mask, rig[top], T_rb,
+                               (free["x"], free["y"]), size[2],
+                               symmetry=int(round(2 * np.pi / period)))
+    r = BF.fit_box(rig, T_rb, obs, size, init=[free["x"], free["y"]],
+                   yaw_period=period, fixed_yaw=yaw)
+    r.update(coherence=coh, yaw_silhouette=free["yaw"],
+             x_free=free["x"], y_free=free["y"])
+    return obs, r
+
+
 def wrap(a: float, period: float) -> float:
     return (a + period / 2) % period - period / 2
 
@@ -172,34 +209,12 @@ def main() -> None:
                 for n, r in recs.items()}
 
     def measure(imgs, init):
-        obs = {}
         for n in names:
             if n not in rois:
                 rois[n] = board_roi(rig[n], T_rb, grid, args.roi_margin,
                                     size[2] * 2, imgs[n].shape)
-            m = colour_mask(imgs[n], hues, args.sat_min, args.val_min)
-            o = BF.observe(m, rois[n])
-            if o is not None:
-                obs[n] = o
-        if len(obs) < 2:
-            return obs, None
-        free = BF.fit_box(rig, T_rb, obs, size, init=init, yaw_period=period)
-        ## A warm start can get stuck if the cube was moved a lot between
-        ## frames; a bad fit triggers the full search.
-        if init is not None and max(free["rms_px"].values()) > 2.5:
-            free = BF.fit_box(rig, T_rb, obs, size, yaw_period=period)
-        ## Yaw from the top face's edge directions, then x, y refitted with
-        ## yaw held there.  The free fit's yaw is kept for comparison only:
-        ## at 640x480 the silhouettes barely constrain it.
-        top = names[0]
-        yaw, coh = BF.top_face_yaw(imgs[top], obs[top].mask, rig[top], T_rb,
-                                   (free["x"], free["y"]), size[2],
-                                   symmetry=int(round(2 * np.pi / period)))
-        r = BF.fit_box(rig, T_rb, obs, size, init=[free["x"], free["y"]],
-                       yaw_period=period, fixed_yaw=yaw)
-        r.update(coherence=coh, yaw_silhouette=free["yaw"],
-                 x_free=free["x"], y_free=free["y"])
-        return obs, r
+        return fit_cube(rig, T_rb, imgs, rois, size, hues, args.sat_min,
+                        args.val_min, period, init)
 
     try:
         while True:

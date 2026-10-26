@@ -405,8 +405,22 @@ class WorldView:
 
     # -------------------------------------------------------------- #
     def jog(self, arm: str, axis: str, step_m: float,
-            point: str = "flange") -> Dict[str, Any]:
-        """Move one arm `step_m` along a WORLD axis and report the result."""
+            point: str = "flange", close_loop: bool = False
+            ) -> Dict[str, Any]:
+        """Move one arm `step_m` along a WORLD axis and report the result.
+
+        close_loop: after the open-loop move settles, keep correcting until
+        the MEASURED position (FK of the servos' reported joints) is within
+        --jog-tol-mm of the commanded target on every axis.  Each pass aims
+        past the target by the remaining error -- integral action, which
+        is what removes the steady-state shortfall gravity and the servos'
+        position control leave behind (a commanded 50 mm up typically
+        measures ~41).  It stops after --jog-max-iter passes, or when the aim
+        would have to sit more than --jog-max-overshoot-mm past the target,
+        which is what a blocked arm (the table, the cube) looks like: it
+        reports that rather than pushing harder.  Encoder-measured, so it
+        corrects servo error, not link flex -- the ruler is still the truth.
+        """
         if not self.live:
             return {"error": "jog needs --from-robot"}
         if ESTOP.triggered:
@@ -443,6 +457,62 @@ class WorldView:
         T_ik = self._pose_of(sess, plan[-1], offset)
         sess.settle(self.args.settle)
         T1 = self._pose_of(sess, sess.read_q_driver(), offset)
+        open_loop_mm = (T1[:3, 3] - T0[:3, 3]) * 1e3
+
+        passes, stop = [], None
+        q_cmd = plan[-1]                 # what the servos are now holding toward
+        if close_loop:
+            target = T0[:3, 3] + delta
+            aim = target.copy()
+            tol = self.args.jog_tol_mm * 1e-3
+            for _ in range(self.args.jog_max_iter):
+                err = target - T1[:3, 3]
+                if np.all(np.abs(err) <= tol):
+                    break
+                aim = aim + err
+                if np.linalg.norm(aim - target) * 1e3 > self.args.jog_max_overshoot_mm:
+                    stop = (f"stopped: reaching the target would need aiming "
+                            f"more than {self.args.jog_max_overshoot_mm:.0f} "
+                            f"mm past it -- is the arm blocked?")
+                    break
+                if ESTOP.triggered:
+                    stop = "stopped: emergency stop"
+                    break
+                ## The ERROR comes from the measured pose (that is the
+                ## feedback), but the new command builds on what was last
+                ## COMMANDED.  Starting from the measured joints would first
+                ## command the arm down by its gravity sag (AGENTS.md rule 3).
+                T_cmd = self._pose_of(sess, q_cmd, offset)
+                n = max(1, int(np.ceil(np.linalg.norm(aim - T_cmd[:3, 3])
+                                       / 0.005)))
+                q, fix = q_cmd.copy(), []
+                for k in range(1, n + 1):
+                    Tk = T0.copy()
+                    Tk[:3, 3] = T_cmd[:3, 3] + (aim - T_cmd[:3, 3]) * (k / n)
+                    q = self._solve_for(sess, q, Tk, offset)
+                    fix.append(q.copy())
+                _, env_bad, _ = WS.check_configs(sess.frames, sess.bridge,
+                                                 [q_cmd] + fix, arm)
+                if env_bad:
+                    stop = ("stopped: the correction leaves the measured "
+                            "free space (" + ", ".join(b[0] for b in env_bad)
+                            + ")")
+                    break
+                for qq in fix:
+                    sess.command(qq, self.args.moving_time,
+                                 self.args.max_step, self.args.limit_margin)
+                    time.sleep(self.args.moving_time)
+                q_cmd = fix[-1]
+                sess.settle(self.args.settle)
+                T1 = self._pose_of(sess, sess.read_q_driver(), offset)
+                passes.append({
+                    "aim_past_target_mm": ((aim - target) * 1e3).tolist(),
+                    "error_after_mm": ((target - T1[:3, 3]) * 1e3).tolist()})
+            else:
+                if np.any(np.abs(target - T1[:3, 3]) > tol):
+                    stop = (f"stopped: still outside "
+                            f"{self.args.jog_tol_mm:.1f} mm after "
+                            f"{self.args.jog_max_iter} corrections")
 
         entry = {
             "arm": arm, "axis": axis, "step_m": step_m,
@@ -452,7 +522,11 @@ class WorldView:
             "measured_mm": ((T1[:3, 3] - T0[:3, 3]) * 1e3).tolist(),
             "start_xyz_m": T0[:3, 3].tolist(),
             "end_xyz_m": T1[:3, 3].tolist(),
+            "close_loop": close_loop,
         }
+        if close_loop:
+            entry.update(open_loop_measured_mm=open_loop_mm.tolist(),
+                         corrections=passes, stopped=stop)
         self.jog_log.append(entry)
         return entry
 
@@ -502,11 +576,47 @@ def main() -> None:
                          "default and never used by the record loop -- the "
                          "D405 is short-range and unreliable at scene "
                          "distances.")
+    ap.add_argument("--measure-images", default="table",
+                    choices=["table", "camera"],
+                    help="where the Measure tab draws the live images: "
+                         "'table' lays a downward-looking camera's image on "
+                         "the table and stands the others on it (needs a "
+                         "board-origin file); 'camera' puts each on its "
+                         "frustum")
+    ap.add_argument("--measure-display-yaw", type=float, default=180.0,
+                    help="before anchoring, the Measure tab is drawn in the "
+                         "table (board) frame turned by this many degrees "
+                         "about up, so it faces the arms; display only")
     ap.add_argument("--frustum-scale", type=float, default=0.35,
                     help="how far in front of each camera its clickable "
                          "image plane is drawn, in metres. Bigger is "
                          "easier to click; it does not affect any "
                          "geometry.")
+    ap.add_argument("--cube", action="store_true",
+                    help="add the Cube tab: the tracked cube (on the table "
+                         "from the scene cameras, held from the grasp + FK), "
+                         "a draggable goal, and the error between them. "
+                         "Opens top_scene, low_scene and the wrist camera. "
+                         "Needs the rig anchored (scene_extrinsics.py).")
+    ap.add_argument("--cube-origin", default=None,
+                    help="board-origin JSON defining the table plane "
+                         "(default: newest data/measurements/*/origin.json)")
+    ap.add_argument("--cube-size", nargs=3, type=float,
+                    default=[0.0315, 0.0315, 0.040], metavar=("W", "D", "H"),
+                    help="cube size in metres")
+    ap.add_argument("--cube-object", default="cube",
+                    help="shape_sorter colour class to track")
+    ap.add_argument("--cube-arm", default="right", choices=("left", "right"),
+                    help="arm whose wrist camera decides 'held'")
+    ap.add_argument("--jog-tol-mm", type=float, default=1.0,
+                    help="closed-loop jog: stop correcting once the measured "
+                         "position is within this of the target on every axis")
+    ap.add_argument("--jog-max-iter", type=int, default=4,
+                    help="closed-loop jog: correction passes at most")
+    ap.add_argument("--jog-max-overshoot-mm", type=float, default=25.0,
+                    help="closed-loop jog: never aim further than this past "
+                         "the target (a blocked arm would otherwise push "
+                         "harder every pass)")
     ap.add_argument("--moving-time", type=float, default=0.15)
     ap.add_argument("--max-step", type=float, default=0.10)
     ap.add_argument("--limit-margin", type=float, default=0.02)
@@ -519,6 +629,16 @@ def main() -> None:
         args.cameras = ["top_scene", "low_scene"]
         print("  --measure with no --cameras: defaulting to "
               "top_scene low_scene")
+    ## The Cube tab needs both scene cameras and the wrist camera.  The
+    ## wrist one is streamed but kept OUT of the Measure tab's camera list:
+    ## it has no calibrated mount, and the measurement rig would refuse it.
+    measure_cameras = list(args.cameras or [])
+    if args.cube:
+        wrist = f"{args.cube_arm}_wrist"
+        args.cameras = list(args.cameras or [])
+        for c in ("top_scene", "low_scene", wrist):
+            if c not in args.cameras:
+                args.cameras.append(c)
 
     if args.from_robot:
         ensure_ros_path()
@@ -549,8 +669,6 @@ def main() -> None:
     # World origin: the frame every number in this package refers to.
     server.scene.add_frame("/world", axes_length=0.25, axes_radius=0.006,
                            origin_radius=0.012)
-    server.scene.add_label("/world/label", f"{WORLD_FRAME} (world origin)",
-                           position=(0.0, 0.0, 0.06))
 
     urdf_vis = ViserUrdf(server, view.frames.urdf, root_node_name="/robot")
 
@@ -640,6 +758,21 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
 `T_a_b` maps points from **b** into **a**, and is the pose of **b** in **a**.
 `T_world_camera = T_world_ee @ T_ee_camera`.
 """)
+        ## Each label is a child of its marker, so hiding the marker hides
+        ## the label with it.
+        show_flange = server.gui.add_checkbox("flange frames + labels", True)
+        show_tcp = server.gui.add_checkbox("TCP points + labels", True)
+        show_cams = server.gui.add_checkbox("camera points + labels", True)
+
+        def _toggle(handles, box):
+            @box.on_update
+            def _(_) -> None:
+                for h in handles.values():
+                    h.visible = bool(box.value)
+
+        _toggle(ee_frames, show_flange)
+        _toggle(tcp_dots, show_tcp)
+        _toggle(cam_frames, show_cams)
 
     ## Live images go in their own tab, so they are one click away rather
     ## than a scroll past every arm control.
@@ -670,9 +803,12 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
     if args.measure:
         import measure_view
         measure_panel = measure_view.attach(
-            server, tabs, list(args.cameras or []), cam_workers,
+            server, tabs, measure_cameras, cam_workers,
             world_view=view, depth_enabled=args.depth,
-            frame=args.measure_frame, frustum_scale=args.frustum_scale)
+            frame=args.measure_frame, frustum_scale=args.frustum_scale,
+            placement=args.measure_images,
+            display_yaw_deg=args.measure_display_yaw,
+            cube_size=tuple(args.cube_size), cube_object=args.cube_object)
         if measure_panel is not None:
             print(f"  measuring in frame '{measure_panel.rig.ref_frame}' "
                   f"with {', '.join(measure_panel.usable) or 'no cameras'}")
@@ -687,6 +823,14 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
                   "           Live images still work; see the Measure tab, or"
                   " run\n"
                   "           python calibration/scene_extrinsics.py status")
+
+    cube_panel = None
+    if args.cube:
+        import cube_view
+        cube_panel = cube_view.attach(
+            server, tabs, cam_workers, origin_file=args.cube_origin,
+            size=tuple(args.cube_size), obj=args.cube_object,
+            arm=args.cube_arm)
 
     base_xy = {}
     for arm in ARM_ORDER:
@@ -972,6 +1116,33 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
             jog_step = server.gui.add_slider("step (mm)", min=1.0, max=50.0,
                                              step=1.0,
                                              initial_value=args.jog_step * 1e3)
+            ## The TCP is where the CLOSED fingertips meet (tcp_offsets.json,
+            ## touch-calibrated), so close the gripper to give the anchor
+            ## clicks a sharp point to land on.
+            grip_close = server.gui.add_button("close gripper")
+            grip_open = server.gui.add_button("open gripper")
+
+            def _grip(position):
+                from gripper import command_gripper
+                arm = jog_arm.value
+                sess = view.sessions.get(arm)
+                if sess is None or not ARM_CONFIG[arm]["has_gripper"]:
+                    jog_result.content = f"**{arm} has no gripper to command**"
+                    return
+                command_gripper(sess.robots[arm], position)
+
+            @grip_close.on_click
+            def _(_) -> None:
+                from gripper import GRIPPER_CLOSED
+                _grip(GRIPPER_CLOSED)
+
+            @grip_open.on_click
+            def _(_) -> None:
+                from gripper import GRIPPER_OPEN
+                _grip(GRIPPER_OPEN)
+
+            jog_close = server.gui.add_checkbox(
+                "correct until measured = commanded", True)
             jog_buttons = {ax: server.gui.add_button(ax) for ax in AXES}
             jog_result = server.gui.add_markdown("_no jog yet_")
 
@@ -1009,7 +1180,8 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
                 @jog_buttons[ax].on_click
                 def _(_) -> None:
                     r = view.jog(jog_arm.value, ax,
-                                 jog_step.value * 1e-3, jog_point.value)
+                                 jog_step.value * 1e-3, jog_point.value,
+                                 close_loop=bool(jog_close.value))
                     jog_result.content = _jog_md(r)
                     print(f"  jog {jog_arm.value} {ax} "
                           f"{jog_step.value:.0f} mm -> "
@@ -1037,6 +1209,7 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
             fk = view.frames.fk(q_urdf)
 
             q_drv = view.read_q_driver()
+            tcp_poses = {}
             for arm in ARM_ORDER:
                 T = fk[ARM_CONFIG[arm]["ee_link"]]
                 h = ee_frames[arm]
@@ -1056,7 +1229,8 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
                 ## twice the translation, floating off in space.
                 if arm in tcp_dots:
                     ## /tcp/<arm> is top-level, so this one IS absolute.
-                    tcp_dots[arm].position = tuple(TCP.tcp_pose(T, arm)[:3, 3])
+                    tcp_poses[arm] = TCP.tcp_pose(T, arm)
+                    tcp_dots[arm].position = tuple(tcp_poses[arm][:3, 3])
                 readouts[arm].content = (f"_source: {src}_{warn}\n\n"
                                          + _pose_md(T, base_xy[arm]))
                 joint_readouts[arm].content = _joints_md(
@@ -1076,6 +1250,19 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
                 if rec is not None and rec.image is not None:
                     h.image = rec.image
 
+            if cube_panel is not None:
+                ## Same rule as the Measure tab: a failure here must not
+                ## take the viewer (and the STOP button) down with it.
+                try:
+                    cube_panel.update(
+                        {a: T for a, T in tcp_poses.items()
+                         if view.arm_is_live(a)},
+                        {a: _aperture(view.frames, q_urdf, a)
+                         if view.arm_is_live(a) else None
+                         for a in tcp_poses})
+                except Exception as e:  # noqa: BLE001
+                    print(f"  [cube] {type(e).__name__}: {e}")
+
             if measure_panel is not None:
                 ## Undistorting two 640x480 frames every tick is the most
                 ## expensive thing in this loop; a failure here must not
@@ -1089,10 +1276,23 @@ Grid squares are 10 cm. All three arm bases sit 20 mm above z=0.
     except KeyboardInterrupt:
         print("\n  shutting down")
     finally:
+        if cube_panel is not None:
+            cube_panel.stop()
         for w in cam_workers.values():
             w.stop()
         if view.jog_log:
             _save_jog(view)
+
+
+def _aperture(frames, q_urdf, arm: str) -> Optional[float]:
+    """Gripper opening, 0 = closed stop .. 1 = full travel (open reads
+    ~0.88: the servo's mechanical stop, see kinematics.py)."""
+    from kinematics import FINGER_CLOSED_M, FINGER_JOINTS, FINGER_TRAVEL_M
+    names = FINGER_JOINTS.get(arm)
+    if names is None:
+        return None
+    q = float(q_urdf[frames.actuated_names.index(names[0])])
+    return (q - FINGER_CLOSED_M) / (FINGER_TRAVEL_M - FINGER_CLOSED_M)
 
 
 def _pose_line(T: np.ndarray) -> str:
@@ -1231,14 +1431,26 @@ def _jog_md(r: Dict[str, Any]) -> str:
         return f"**{r['error']}**"
     c, i, m = (np.asarray(r[k]) for k in
                ("commanded_mm", "ik_predicted_mm", "measured_mm"))
+    rows = [f"| IK predicted | {i[0]:+.2f} | {i[1]:+.2f} | {i[2]:+.2f} | "
+            f"{np.linalg.norm(i):.2f} |"]
+    tail = ""
+    if r.get("close_loop"):
+        o = np.asarray(r["open_loop_measured_mm"])
+        rows.append(f"| measured, open loop | {o[0]:+.2f} | {o[1]:+.2f} | "
+                    f"{o[2]:+.2f} | {np.linalg.norm(o):.2f} |")
+        e = m - c
+        tail = (f"\n{len(r['corrections'])} correction pass(es); final error "
+                f"`[{e[0]:+.2f}, {e[1]:+.2f}, {e[2]:+.2f}]` mm"
+                + (f"\n\n**{r['stopped']}**" if r.get("stopped") else ""))
     return f"""
 **{r['arm']}  {r['axis']}  {r['step_m']*1e3:.0f} mm**
 
 | | x | y | z | ‖·‖ |
 |---|---|---|---|---|
 | commanded | {c[0]:+.2f} | {c[1]:+.2f} | {c[2]:+.2f} | {np.linalg.norm(c):.2f} |
-| IK predicted | {i[0]:+.2f} | {i[1]:+.2f} | {i[2]:+.2f} | {np.linalg.norm(i):.2f} |
-| measured | {m[0]:+.2f} | {m[1]:+.2f} | {m[2]:+.2f} | {np.linalg.norm(m):.2f} |
+{chr(10).join(rows)}
+| **measured** | {m[0]:+.2f} | {m[1]:+.2f} | {m[2]:+.2f} | {np.linalg.norm(m):.2f} |
+{tail}
 
 all mm. Now measure it on the real arm with a ruler.
 """

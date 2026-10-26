@@ -306,13 +306,18 @@ def run() -> None:
             idx = frames.joint_indices(arm)
             close(u[idx], q[idx], 1e-9, f"{arm} unchanged")
 
-    @check("the middle waist really is shifted by pi")
+    @check("the middle waist is shifted by pi - the physical re-clock")
     def _():
+        from arm_config import middle_waist_reclock
         q = np.zeros(frames.num_actuated)
-        u = bridge.to_urdf(q)
         w = frames.actuated_names.index("middle_base")
-        expect = (np.pi + np.pi) % (2 * np.pi) - np.pi
-        close(u[w], expect, 1e-9, "waist offset")
+        wrap = lambda a: (a + np.pi) % (2 * np.pi) - np.pi
+        ## The default bridge applies the configured re-clock...
+        close(bridge.to_urdf(q)[w], wrap(np.pi - middle_waist_reclock()),
+              1e-9, "waist offset (default = physical re-clock)")
+        ## ...and an explicit 0 is the pre-re-clock frame, offset pi.
+        close(JointFrameBridge(frames.robot, waist_driver_shift=0.0)
+              .to_urdf(q)[w], wrap(np.pi), 1e-9, "waist offset (shift 0)")
 
     ## -------------------------------------------------------------- ##
     print("\n--- camera mounts ---")

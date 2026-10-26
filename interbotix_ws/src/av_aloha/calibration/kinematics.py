@@ -198,9 +198,16 @@ class JointFrameBridge:
     data_collection.py does this; so does everything here.
     """
 
-    def __init__(self, robot, waist_driver_shift: float = 0.0):
+    def __init__(self, robot, waist_driver_shift: Optional[float] = None):
         import study_ik  # lazy: pulls in jax; not needed for URDF-only reports
 
+        ## None = the waist motor's PHYSICAL re-clock (arm_config.py).  The
+        ## default used to be 0.0, the pre-re-clock frame, so every tool that
+        ## did not pass the shift -- world_view, the gate viewer, camera_mount
+        ## -- drew the middle arm turned 180 degrees about its waist.
+        if waist_driver_shift is None:
+            from arm_config import middle_waist_reclock
+            waist_driver_shift = middle_waist_reclock()
         self._study_ik = study_ik
         self.waist_urdf_offset = float(np.pi - waist_driver_shift)
         self.waist_driver_shift = float(waist_driver_shift)

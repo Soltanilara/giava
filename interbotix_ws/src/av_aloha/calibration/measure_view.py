@@ -153,19 +153,37 @@ class IdealView:
                                   xy[:, 1] * self.f + self.cy], axis=-1)
         return out[0] if np.asarray(p_ref).ndim == 1 else out
 
-    def pixel_from_click(self, ray_direction) -> Optional[np.ndarray]:
-        """World-frame click ray -> ideal pixel, or None if behind/outside.
+    def plane_depth(self, scale: float) -> float:
+        """Camera-frame depth of the image plane viser draws for a frustum
+        of this fov/aspect and `scale` (CameraFrustumVariants.tsx: the
+        frustum is normalised to a fixed volume, then scaled)."""
+        t = np.tan(self.fov / 2.0)
+        return scale / float(np.cbrt(t * t * self.aspect / 3.0))
 
-        The frustum was built with THIS view's fov and aspect, so the ray's
-        camera-frame direction divided by its z is the clicked pixel's
-        normalised coordinate exactly -- see the module docstring."""
-        d = np.asarray(ray_direction, dtype=float)
+    def pixel_from_click(self, ray_origin, ray_direction,
+                         scale: float) -> Optional[np.ndarray]:
+        """Reference-frame click ray -> ideal pixel, or None if it misses.
+
+        The ray starts at the VIEWER's eye, not at this camera, so its
+        direction alone says nothing about the pixel.  It is intersected
+        with the frustum's image plane (z = plane_depth in the camera
+        frame); the hit point divided by that depth is the clicked pixel's
+        normalised coordinate exactly, from any viewpoint.  (The previous
+        version used the direction alone, which is right only with the eye
+        at the camera's optical centre -- from anywhere else most clicks
+        landed outside the image and were dropped.)"""
         R = self.cam.T_ref_cam[:3, :3]
-        d_cam = R.T @ d
-        if d_cam[2] <= 1e-9:
+        o_cam = R.T @ (np.asarray(ray_origin, float) - self.cam.T_ref_cam[:3, 3])
+        d_cam = R.T @ np.asarray(ray_direction, float)
+        z = self.plane_depth(scale)
+        if abs(d_cam[2]) < 1e-12:
             return None
-        uv = np.array([d_cam[0] / d_cam[2] * self.f + self.cx,
-                       d_cam[1] / d_cam[2] * self.f + self.cy])
+        s = (z - o_cam[2]) / d_cam[2]
+        if s <= 0:
+            return None
+        hit = o_cam + s * d_cam
+        uv = np.array([hit[0] / z * self.f + self.cx,
+                       hit[1] / z * self.f + self.cy])
         if not (-0.5 <= uv[0] <= self.width - 0.5
                 and -0.5 <= uv[1] <= self.height - 0.5):
             return None
@@ -260,13 +278,48 @@ class MeasurePanel:
 
     def __init__(self, server, tab, rig, workers: Dict[str, Any],
                  world_view=None, depth_enabled: bool = False,
-                 frustum_scale: float = 0.35):
+                 frustum_scale: float = 0.35,
+                 T_ref_table: Optional[np.ndarray] = None,
+                 placement: str = "table",
+                 display_yaw_deg: float = 180.0,
+                 cube: Optional[Dict[str, Any]] = None):
         self.server = server
         self.rig = rig
         self.workers = workers
         self.wv = world_view
         self.depth_enabled = depth_enabled
         self.frustum_scale = frustum_scale
+
+        ## Where the images are drawn.  "table": each camera's live image is
+        ## projected onto the table plane (from a board-origin file), so the
+        ## top camera becomes a map of the table and the low camera's view
+        ## lies on the same surface.  "camera": a plane in front of each
+        ## camera, as a frustum.  Clicks work in both.
+        self.T_ref_table = T_ref_table
+        self.placement = placement if T_ref_table is not None else "camera"
+
+        ## Display transform: the rig's reference frame -> the viewer's
+        ## world.  Anchored, they are the same (`base`).  Unanchored, the
+        ## reference frame is the top camera's OPTICAL frame, whose +z is
+        ## its viewing axis -- drawn as-is it put both images upside down or
+        ## mirrored.  With a table origin, the unanchored scene is drawn in
+        ## the TABLE frame instead (z up, table at z = 0), and says so: it
+        ## is upright, but the robot is not registered to it.
+        ## The board's x/y are wherever the board was laid, so the table
+        ## frame is also turned by `display_yaw_deg` about its up axis to
+        ## face the arms roughly the right way.  Display only: every click
+        ## goes back through T_world_ref, so the numbers are unaffected.
+        self.T_world_ref = np.eye(4)
+        if rig.ref_frame != "base" and T_ref_table is not None:
+            c, s_ = (np.cos(np.radians(display_yaw_deg)),
+                     np.sin(np.radians(display_yaw_deg)))
+            Rz = np.eye(4)
+            Rz[:2, :2] = [[c, -s_], [s_, c]]
+            self.T_world_ref = Rz @ np.linalg.inv(T_ref_table)
+        self.server.scene.add_frame(
+            "/measure", show_axes=False,
+            position=tuple(self.T_world_ref[:3, 3]),
+            wxyz=tuple(matrix_to_quat_wxyz(self.T_world_ref[:3, :3])))
 
         ## Only cameras that are BOTH posed and streaming can be measured
         ## with. The rest are reported, not silently dropped.
@@ -292,37 +345,168 @@ class MeasurePanel:
 
         self._build_scene()
         self._build_gui(tab)
+        self._build_cube(cube)
 
     # ------------------------------------------------------------- #
     def _build_scene(self) -> None:
+        on_table = self.placement == "table"
+        Ti = np.linalg.inv(self.T_ref_table) if on_table else None
+        self._flat: List[str] = []           # projected onto the table
+        self._panels: Dict[str, Any] = {}    # standing image planes
+        self._panel_shift: Dict[str, np.ndarray] = {}
         for name in self.usable:
             iv = self.views[name]
             T = self.rig[name].T_ref_cam
+            ## A camera looking DOWN at the table has its image laid flat on
+            ## the table; any other camera keeps its own image plane, slid
+            ## along the table normal so the plane's bottom edge rests on
+            ## the table.  Either way the frustum stays where the camera is,
+            ## as a marker without an image.
+            looks_down = on_table and (Ti[:3, :3] @ T[:3, 2])[2] < -0.5
+            if looks_down:
+                self._flat.append(name)
             node = self.server.scene.add_camera_frustum(
                 f"/measure/{name}", fov=iv.fov, aspect=iv.aspect,
-                scale=self.frustum_scale, line_width=1.5,
-                color=self.colours[name],
-                image=np.zeros((iv.height, iv.width, 3), dtype=np.uint8),
+                scale=self.frustum_scale * (0.3 if on_table else 1.0),
+                line_width=1.5, color=self.colours[name],
+                image=None if on_table else
+                np.zeros((iv.height, iv.width, 3), dtype=np.uint8),
                 format="jpeg", jpeg_quality=75,
                 position=tuple(T[:3, 3]),
                 wxyz=tuple(matrix_to_quat_wxyz(T[:3, :3])))
             self._nodes[name] = node
 
-            @node.on_click
-            def _(event, _name=name) -> None:
-                self._on_click(_name, event)
+            if not on_table:
+                @node.on_click
+                def _(event, _name=name) -> None:
+                    self._on_click(_name, event)
+        if self._flat:
+            self._build_table()
+        for name in self.usable:
+            if on_table and name not in self._flat:
+                self._build_panel(name)
 
-            self.server.scene.add_label(
-                f"/measure/{name}/name", f"{name}  (click me)",
-                position=(0.0, 0.0, -0.03))
+    def _build_panel(self, name: str) -> None:
+        """The camera's own image plane, moved only along the table normal
+        so its lowest edge sits on the table.  Same plane viser would draw
+        for the frustum (plane_depth), so a click maps back exactly once
+        the shift is undone."""
+        iv = self.views[name]
+        T = self.rig[name].T_ref_cam
+        z = iv.plane_depth(self.frustum_scale)
+        hw, hh = z * np.tan(iv.fov / 2.0) * iv.aspect, z * np.tan(iv.fov / 2.0)
+        corners_cam = np.array([[sx * hw, sy * hh, z] for sx in (-1, 1)
+                                for sy in (-1, 1)])
+        corners_ref = corners_cam @ T[:3, :3].T + T[:3, 3]
+        Ti = np.linalg.inv(self.T_ref_table)
+        height = (corners_ref @ Ti[:3, :3].T + Ti[:3, 3])[:, 2]
+        shift = -float(height.min()) * self.T_ref_table[:3, 2]   # along normal
+        ## ...and along the camera's horizontal viewing direction until the
+        ## panel stands on the FAR edge of the flat image: behind the scene
+        ## as the camera sees it, so it frames the scene instead of cutting
+        ## through it, and is read from the camera's side (not mirrored).
+        if self._flat:
+            x0, y0, x1, y1 = self._table_extent
+            view_t = Ti[:3, :3] @ T[:3, 2]
+            h = np.array([view_t[0], view_t[1]])
+            if np.linalg.norm(h) > 1e-6:
+                h /= np.linalg.norm(h)
+                c_t = (Ti[:3, :3] @ (T[:3, :3] @ np.array([0.0, 0.0, z])
+                                     + T[:3, 3]) + Ti[:3, 3])[:2]
+                edge = max(np.dot(h, (x, y)) for x in (x0, x1)
+                           for y in (y0, y1))
+                back = np.dot(h, c_t) - edge
+                shift = shift - back * (self.T_ref_table[:3, :3]
+                                        @ np.array([h[0], h[1], 0.0]))
+        self._panel_shift[name] = shift
+        centre = T[:3, :3] @ np.array([0.0, 0.0, z]) + T[:3, 3] + shift
+        ## viser images: column -> local +x, row -> local +y, the same as
+        ## the camera's own x (right) and y (down), so the camera rotation
+        ## is the image node's rotation.
+        h = self.server.scene.add_image(
+            f"/measure/panel_{name}",
+            np.zeros((iv.height, iv.width, 3), np.uint8),
+            render_width=2 * hw, render_height=2 * hh, format="jpeg",
+            jpeg_quality=75, position=tuple(centre),
+            wxyz=tuple(matrix_to_quat_wxyz(T[:3, :3])))
+        self._panels[name] = h
+
+        @h.on_click
+        def _(event, _name=name) -> None:
+            o, d = self._ray_ref(event)
+            uv = self.views[_name].pixel_from_click(
+                o - self._panel_shift[_name], d, self.frustum_scale)
+            if uv is not None:
+                self._pick(_name, uv)
+
+    def _build_table(self, res: float = 0.0025) -> None:
+        """Remap from a table-plane grid to the flat camera's ideal pixels.
+
+        The grid covers where that camera's image corners meet the table
+        (bounded to +-1 m around the board origin), one texel per `res`
+        metres.  Texel (col, row) is table point (x0 + col*res, y0 +
+        row*res): viser draws an image with column -> local +x and row ->
+        local +y (ThreeAssets.tsx ViserImage: a plane flipped pi about x),
+        so placing the node in the table frame lines the two up."""
+        Tt = self.T_ref_table
+        Ti = np.linalg.inv(Tt)
+        name = self._flat[0]
+        iv = self.views[name]
+        Tc = Ti @ self.rig[name].T_ref_cam            # camera in table frame
+        hits = []
+        for u, v in ((0, 0), (iv.width, 0), (0, iv.height),
+                     (iv.width, iv.height)):
+            d = Tc[:3, :3] @ np.array([(u - iv.cx) / iv.f,
+                                       (v - iv.cy) / iv.f, 1.0])
+            if d[2] < -1e-6:                          # heads down to the table
+                hits.append((Tc[:3, 3] - Tc[2, 3] / d[2] * d)[:2])
+        hits = np.clip(np.asarray(hits) if hits else
+                       np.array([[-0.5, -0.5], [0.5, 0.5]]), -1.0, 1.0)
+        (x0, y0), (x1, y1) = hits.min(axis=0), hits.max(axis=0)
+        W, H = int(np.ceil((x1 - x0) / res)), int(np.ceil((y1 - y0) / res))
+        gx, gy = np.meshgrid(x0 + (np.arange(W) + 0.5) * res,
+                             y0 + (np.arange(H) + 0.5) * res)
+        P = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)], -1)
+        uv = iv.project_ref(P @ Tt[:3, :3].T + Tt[:3, 3])
+        self._table_map = (
+            np.nan_to_num(uv[:, 0], nan=-1.0).reshape(H, W).astype(np.float32),
+            np.nan_to_num(uv[:, 1], nan=-1.0).reshape(H, W).astype(np.float32))
+        ## 0.5 mm above the plane so the robot's grid does not z-fight it.
+        centre = Tt @ np.array([(x0 + x1) / 2, (y0 + y1) / 2, 0.0005, 1.0])
+        self._table_node = self.server.scene.add_image(
+            "/measure/table_image", np.zeros((H, W, 3), np.uint8),
+            render_width=W * res, render_height=H * res, format="jpeg",
+            jpeg_quality=75, position=tuple(centre[:3]),
+            wxyz=tuple(matrix_to_quat_wxyz(Tt[:3, :3])))
+        self._table_extent = (x0, y0, x1, y1)
+
+        @self._table_node.on_click
+        def _(event) -> None:
+            self._on_table_click(name, event)
 
     def _build_gui(self, tab) -> None:
+        self._tab = tab
         g = self.server.gui
         with tab:
             if not self.usable:
                 g.add_markdown(self._nothing_usable_md())
                 self.readout = g.add_markdown("")
                 return
+
+            if self.placement == "table":
+                g.add_markdown(
+                    "_Images: a camera looking down is laid flat on the "
+                    "table; the others stand on it. Click either to pick a "
+                    "pixel in that camera. A point ABOVE the table (the TCP "
+                    "in the air) still picks the right pixel on the flat "
+                    "image: what lies at each table point is what the camera "
+                    "saw along that ray._")
+            if self.rig.ref_frame != "base" and self.T_ref_table is not None:
+                g.add_markdown(
+                    "⚠ **Not anchored: this tab is drawn in the TABLE frame** "
+                    "(table at z = 0, z up) so the images are upright. The "
+                    "robot is NOT registered to it yet — the cameras and arms "
+                    "will not line up until you anchor.")
 
             self.readout = g.add_markdown(self._idle_md())
 
@@ -410,12 +594,40 @@ class MeasurePanel:
             self._save_correspondences()
 
     # ------------------------------------------------------------- #
+    def _ray_ref(self, event):
+        """The click ray, viewer world -> the rig's reference frame."""
+        Ti = np.linalg.inv(self.T_world_ref)
+        o = Ti[:3, :3] @ np.asarray(event.ray_origin, float) + Ti[:3, 3]
+        d = Ti[:3, :3] @ np.asarray(event.ray_direction, float)
+        return o, d
+
     def _on_click(self, name: str, event) -> None:
         iv = self.views[name]
-        uv = iv.pixel_from_click(event.ray_direction)
+        o, d = self._ray_ref(event)
+        uv = iv.pixel_from_click(o, d, self.frustum_scale)
         if uv is None:
             return
-        self.picks[name] = Pick(camera=name, uv_ideal=uv,
+        self._pick(name, uv)
+
+    def _on_table_click(self, name: str, event) -> None:
+        o, d = self._ray_ref(event)
+        Ti = np.linalg.inv(self.T_ref_table)
+        o_t, d_t = Ti[:3, :3] @ o + Ti[:3, 3], Ti[:3, :3] @ d
+        if abs(d_t[2]) < 1e-12:
+            return
+        p_t = o_t - o_t[2] / d_t[2] * d_t                # on the table plane
+        p_ref = self.T_ref_table[:3, :3] @ p_t + self.T_ref_table[:3, 3]
+        iv = self.views[name]
+        uv = iv.project_ref(p_ref)
+        if not (np.all(np.isfinite(uv))
+                and -0.5 <= uv[0] <= iv.width - 0.5
+                and -0.5 <= uv[1] <= iv.height - 0.5):
+            return
+        self._pick(name, uv)
+
+    def _pick(self, name: str, uv) -> None:
+        iv = self.views[name]
+        self.picks[name] = Pick(camera=name, uv_ideal=np.asarray(uv, float),
                                 uv_real=np.asarray(iv.real_pixel(uv),
                                                    dtype=float).ravel())
         self._recompute()
@@ -506,8 +718,78 @@ class MeasurePanel:
             color=self.colours[name], line_width=1.5)
 
     # ------------------------------------------------------------- #
+    def _build_cube(self, cube: Optional[Dict[str, Any]]) -> None:
+        """The scene-camera cube tracker, drawn in this view: a solid box
+        at the fitted pose, and the fitted box's edges in both images, so
+        you can judge the fit against the real cube.  Needs the table plane
+        (the fit is "a box resting upright on the table") and both scene
+        cameras."""
+        self.cube_tracker = None
+        if (cube is None or self.T_ref_table is None
+                or not all(n in self.usable for n in ("top_scene", "low_scene"))):
+            return
+        from cube_view import CubeTracker
+        g = self.server.gui
+        with self._tab:
+            g.add_markdown("---\n**Tracked cube** (scene cameras)")
+            self.cube_track = g.add_checkbox("track cube", True)
+            self.cube_md = g.add_markdown("_waiting for the tracker_")
+        self.cube_size = tuple(cube["size"])
+        self.cube_tracker = CubeTracker(
+            self.rig, self.T_ref_table, cube["grid"], self.workers,
+            self.cube_size, cube["hues"], cube["sat_min"], cube["val_min"],
+            paused=lambda: not self.cube_track.value)
+        self._cube_node = self.server.scene.add_box(
+            "/measure/cube", color=(60, 220, 90), dimensions=self.cube_size,
+            opacity=0.6, visible=False)
+        self.server.scene.add_frame("/measure/cube/axes", axes_length=0.04,
+                                    axes_radius=0.002, origin_radius=0.003)
+
+    def _cube_fit(self) -> Optional[Dict[str, Any]]:
+        if self.cube_tracker is None:
+            return None
+        m = self.cube_tracker.latest()
+        T = None if m is None else m["T_ref_cube"]
+        self._cube_node.visible = T is not None
+        if T is None:
+            self.cube_md.content = (
+                "_tracking off_" if not self.cube_track.value else
+                f"**no cube** — {self.cube_tracker.status}")
+            return None
+        self._cube_node.position = tuple(T[:3, 3])
+        self._cube_node.wxyz = tuple(matrix_to_quat_wxyz(T[:3, :3]))
+        r = m["fit"]
+        ok = "fit trusted" if m["trusted"] else "⚠ fit NOT trusted"
+        self.cube_md.content = (
+            f"table frame: x **{r['x']*1e3:+.1f}**, y **{r['y']*1e3:+.1f}** mm, "
+            f"centre {r['z_centre']*1e3:.0f} mm up, yaw "
+            f"**{np.degrees(r['yaw']):+.1f}°** (edge coherence "
+            f"{r['coherence']:.2f})  \n"
+            f"silhouette fit "
+            + " / ".join(f"{k} {v:.2f}" for k, v in r["rms_px"].items())
+            + f" px — {ok}  \n"
+            "_Green edges in the images = the fitted box. If they hug the "
+            "real cube, the pose is right._")
+        return m
+
+    def _draw_cube_edges(self, img: np.ndarray, iv, T: np.ndarray) -> None:
+        import cv2
+        from box_fit import BOX_EDGES
+        W, D, H = self.cube_size
+        local = np.array([[sx * W / 2, sy * D / 2, sz * H / 2]
+                          for sz in (-1, 1)
+                          for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+        uv = iv.project_ref(local @ T[:3, :3].T + T[:3, 3])
+        for i, j in BOX_EDGES:
+            if np.all(np.isfinite(uv[[i, j]])):
+                cv2.line(img, tuple(int(round(v)) for v in uv[i]),
+                         tuple(int(round(v)) for v in uv[j]),
+                         (60, 220, 90), 2, cv2.LINE_AA)
+
     def update(self) -> None:
         """Push the newest frames, undistorted, with overlays."""
+        on_table = self.placement == "table"
+        cube = self._cube_fit()
         for name, node in self._nodes.items():
             rec = self.workers[name].snapshot()
             if rec is None or rec.image is None:
@@ -535,7 +817,19 @@ class MeasurePanel:
                     k = int(frac * (len(pts) - 1))
                     labels.append((iv.project_ref(pts[k]),
                                    f"{depths[k]*1e3:.0f}"))
-            node.image = draw_overlay(img, marks, curve_px, labels)
+            shown = draw_overlay(img, marks, curve_px, labels)
+            if cube is not None:
+                self._draw_cube_edges(shown, iv, cube["T_ref_cube"])
+            if not on_table:
+                node.image = shown
+            elif name in self._panels:
+                self._panels[name].image = shown
+            elif name in self._flat:
+                import cv2
+                mx, my = self._table_map
+                self._table_node.image = cv2.remap(
+                    shown, mx, my, cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
     # ------------------------------------------------------------- #
     def _depth_check(self) -> Dict[str, Any]:
@@ -776,6 +1070,20 @@ class MeasurePanel:
             "",
             self._frame_note(),
             "",
+        ]
+        ## Unanchored, the reference frame is the top camera's optical
+        ## frame: its z is DEPTH from that camera, not height.  With a table
+        ## plane, also say where the point is relative to the table.
+        if self.rig.ref_frame != "base" and self.T_ref_table is not None:
+            Ti = np.linalg.inv(self.T_ref_table)
+            q = (Ti[:3, :3] @ p + Ti[:3, 3]) * 1e3
+            lines += [
+                f"**Table frame: [{q[0]:+.1f}, {q[1]:+.1f}, {q[2]:+.1f}] mm** "
+                f"— x, y on the board from its origin corner, z = **height "
+                f"above the table**.",
+                "",
+            ]
+        lines += [
             "| | |",
             "|---|---|",
             f"| ray gap | **{t.ray_gap_mm:.2f} mm** — how close the two "
@@ -863,7 +1171,9 @@ class MeasurePanel:
 
 def attach(server, tabs, cameras: Sequence[str], workers: Dict[str, Any],
            world_view=None, depth_enabled: bool = False,
-           frame: str = "auto", frustum_scale: float = 0.35
+           frame: str = "auto", frustum_scale: float = 0.35,
+           placement: str = "table", display_yaw_deg: float = 180.0,
+           cube_size=None, cube_object: str = "cube"
            ) -> Optional[MeasurePanel]:
     """Add the Measure tab. Returns None (with a note in the tab) if the
     rig cannot be assembled at all -- a missing calibration must not stop
@@ -881,6 +1191,40 @@ def attach(server, tabs, cameras: Sequence[str], workers: Dict[str, Any],
                 "other. Nothing else in this viewer is affected.\n\n"
                 "```\npython calibration/scene_extrinsics.py status\n```")
         return None
+    ## The table plane, from the newest board-origin file (the same one
+    ## the Cube tab uses).  It is stored in the top camera's optical frame;
+    ## put it in whichever frame this rig is in.  Without one, the images
+    ## stay on their frustums.
+    T_ref_table = None
+    try:
+        from cube_view import latest_origin
+        from common import load_json
+        path = latest_origin()
+        if path is not None:
+            o = load_json(path)
+            T_cam_table = np.asarray(o["T_ref_board_row_major"], float)
+            src = o.get("ref_frame")
+            if src == rig.ref_frame:
+                T_ref_table = T_cam_table
+            elif src in rig.names:
+                T_ref_table = rig[src].T_ref_cam @ T_cam_table
+            if T_ref_table is not None:
+                print(f"  measure: images placed on the table from "
+                      f"{path.parent.name}/{path.name}")
+    except Exception as e:  # noqa: BLE001
+        print(f"  measure: no table plane ({e}); images stay on the frustums")
+    cube = None
+    if cube_size is not None and T_ref_table is not None:
+        try:
+            from shape_sorter import CLASSES, SAT_MIN, VAL_MIN
+            cube = {"size": cube_size, "grid": o["grid"],
+                    "hues": CLASSES[cube_object]["hue"],
+                    "sat_min": SAT_MIN, "val_min": VAL_MIN}
+        except Exception as e:  # noqa: BLE001
+            print(f"  measure: no cube tracker ({e})")
     return MeasurePanel(server, tab, rig, workers, world_view=world_view,
                         depth_enabled=depth_enabled,
-                        frustum_scale=frustum_scale)
+                        frustum_scale=frustum_scale,
+                        T_ref_table=T_ref_table,
+                        placement="table" if placement == "table" else "camera",
+                        display_yaw_deg=display_yaw_deg, cube=cube)

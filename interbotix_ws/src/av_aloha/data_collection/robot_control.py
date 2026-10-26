@@ -858,42 +858,11 @@ def safe_move_arm_joints(bot, target_q, total_time=3.0, step_time=0.25, accel_ra
     for q_cmd in waypoints:
         bot.arm.set_joint_positions(q_cmd.tolist(), moving_time=move_t, accel_time=accel_t, blocking=True)
 
-## THE MIDDLE WAIST'S DRIVER FRAME.
-##
-## The motor was physically re-clocked (bolted to the arm at a different
-## angle).  That is invisible to every register -- nothing on the bus can
-## report it -- so it has to be configured here.  (The Homing_Offset register
-## is not used: it is inert in ext_position mode and capped at +/-90 deg.)
-##
-## The re-clock is `theta` such that
-##     driver_new = driver_old + theta
-## which `get_pose` adds to every middle pose and `study_ik` / `kinematics`
-## turn into  waist_urdf_offset = pi - theta.
-##
-## 2026-09-11: the motor was re-clocked by roughly a half turn to move the
-## encoder seam out of the working range (rest went from driver ~+3.13 rad,
-## six ticks off the 0/4096 wrap, to ~0 rad).  MEASURE the exact value and put
-## it here -- do not infer it by differencing two approximate rest poses, and
-## do not guess.  giava.urdf's middle chain was once "corrected" from an
-## assumed relationship that looked right geometrically and sent the real arm
-## to a completely wrong pose (see _2026_08_28_attempted_revert in
-## middle_joint_offsets.json).  Verify with  python verify_middle_urdf.py.
-##
-## MEASURED 2026-09-11: the motor was remounted rotated a HALF TURN, so this
-## is exactly -pi, not an approximation to it.  A half turn is an exact
-## mechanical quantity -- the horn went back on 180 deg round -- so the value
-## is known a priori and does not inherit any pose-measurement error.  (The
-## -3.1309 a rest-pose subtraction suggests is NOT independent evidence: the
-## waist had been jogged to ~0 while the other joints held their old goals, so
-## that difference is just 0.0015 - 3.1324 and means nothing about theta.)
-##
-## Conveniently exact: waist_urdf_offset = pi - (-pi) = 2*pi, and
-## driver_to_urdf wraps into [-pi, pi], so the driver frame and the URDF frame
-## now COINCIDE.  urdf == driver for middle_base, for the first time.
-##
-## 0.0 would be the pre-re-clock frame, i.e. the pose tables in arm_config.py
-## as written.  Override without editing:  GIAVA_MIDDLE_WAIST_RECLOCK=<radians>
-MIDDLE_WAIST_RECLOCK_RAD = -math.pi
+## The waist's physical re-clock lives in arm_config.py, which has no ROS
+## dependency, so offline tools (world_view, the gate viewer, the frame
+## bridge in calibration/kinematics.py) apply the same value.  Re-exported
+## here for the callers that import it from robot_control.
+from arm_config import MIDDLE_WAIST_RECLOCK_RAD, middle_waist_reclock  # noqa: E402,F401
 
 ## DEFAULTS TO THE PHYSICAL RE-CLOCK, NOT ZERO.
 ##
@@ -919,18 +888,6 @@ def set_middle_waist_shift(shift_rad):
         print(f"[frame] middle waist driver-frame shift "
               f"{MIDDLE_WAIST_DRIVER_SHIFT:+.3f} rad applied -- pose tables "
               "and URDF offset adjusted to match")
-
-
-def middle_waist_reclock():
-    """The configured PHYSICAL re-clock of the waist motor, in radians."""
-    raw = os.environ.get("GIAVA_MIDDLE_WAIST_RECLOCK")
-    if raw is None or not str(raw).strip():
-        return float(MIDDLE_WAIST_RECLOCK_RAD)
-    try:
-        return float(raw)
-    except ValueError:
-        raise SystemExit(
-            f"GIAVA_MIDDLE_WAIST_RECLOCK must be a number (radians), got {raw!r}")
 
 
 def resolve_middle_waist_shift(bot):

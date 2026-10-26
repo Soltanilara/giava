@@ -394,6 +394,15 @@ def main() -> None:
             "It must always be >= the capsule distance; that inequality is "
             "the entire safety argument._")
 
+    ## The cube, as world_view's Cube tab sees it (calibration/cube_view.py
+    ## publishes it; only one process can own the cameras).  Clearance is
+    ## GJK against the same convex hulls the gate uses, so it is the real
+    ## distance, not the capsules' pessimistic one.
+    with tabs.add_tab("Cube"):
+        show_cube = server.gui.add_checkbox("show cube + goal", True)
+        cube_md = server.gui.add_markdown("")
+    cube_h: Dict[str, object] = {}
+
     ## The GJK hulls -- what the gate's verdict is ACTUALLY computed from.
     ## Seeing these next to the capsules is the whole point: the capsule is
     ## the fat thing that says "collision", the hulls are the real shape.
@@ -583,6 +592,105 @@ def main() -> None:
                "Capsules are conservative, so this means separation could "
                "not be PROVEN — not that the meshes certainly touch._")
             + extra + "\n\n" + "\n".join(rows))
+        update_cube(fk)
+
+    def update_cube(fk) -> None:
+        """Draw the published cube/goal and the arms' clearance to the cube."""
+        import json
+        from cube_view import LIVE_STATE
+        from capsule_gate import _is_finger
+        from gjk import gjk_distance
+
+        doc = None
+        try:
+            doc = json.loads(LIVE_STATE.read_text())
+        except (OSError, ValueError):
+            pass
+        fresh = doc is not None and time.time() - doc["t"] < 2.0
+        cube = doc.get("cube") if fresh else None
+        goal = doc.get("goal") if fresh else None
+        if not show_cube.value or not fresh:
+            for h in cube_h.values():
+                h.visible = False
+            cube_md.content = (
+                "_hidden_" if not show_cube.value else
+                "**no live cube** — run `calibration/world_view.py "
+                "--from-robot --cube` (it publishes "
+                f"`{LIVE_STATE.relative_to(LIVE_STATE.parents[2])}`)")
+            return
+        size = tuple(doc["size_m"])
+        half = np.asarray(size) / 2.0
+
+        lines = []
+        if goal is not None:
+            G = np.asarray(goal["T_base_goal"])
+            if "goal" not in cube_h:
+                cube_h["goal"] = server.scene.add_box(
+                    "/cube_goal", color=(230, 60, 230), dimensions=size,
+                    wireframe=True)
+            cube_h["goal"].position = tuple(G[:3, 3])
+            cube_h["goal"].wxyz = tuple(jaxlie.SO3.from_matrix(
+                G[:3, :3]).wxyz.tolist())
+            cube_h["goal"].visible = True
+        elif "goal" in cube_h:
+            cube_h["goal"].visible = False
+
+        if cube is None:
+            if "cube" in cube_h:
+                cube_h["cube"].visible = False
+            cube_md.content = "**no cube pose** from world_view right now"
+            return
+        T = np.asarray(cube["T_base_cube"])
+        corners = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1)
+                            for sz in (-1, 1)]) * half
+        V_cube = corners @ T[:3, :3].T + T[:3, 3]
+
+        ## Per link, the nearest hull piece. Pieces whose vertices are all
+        ## far from the cube are skipped before GJK (broad phase).
+        dist: Dict[str, float] = {}
+        for name, parts in hull_meshes.items():
+            if name not in link_names:
+                continue
+            M = np.asarray(jaxlie.SE3(fk[link_names.index(name)]).as_matrix())
+            for hm in parts:
+                V = np.asarray(hm.vertices) @ M[:3, :3].T + M[:3, 3]
+                if np.min(np.linalg.norm(V - T[:3, 3], axis=1)) > 0.25:
+                    continue
+                d_ = gjk_distance(V, V_cube)[0]
+                dist[name] = min(dist.get(name, np.inf), d_)
+        body = sorted((d_, n) for n, d_ in dist.items() if not _is_finger(n))
+        fingers = sorted((d_, n) for n, d_ in dist.items() if _is_finger(n))
+        m = gate.margin
+        nearest = body[0][0] if body else np.inf
+        col = ((232, 60, 60) if nearest < m else
+               (240, 176, 40) if nearest < 2 * m else
+               (255, 200, 40) if cube["source"] == "held" else (60, 220, 90))
+        if "cube" in cube_h:
+            cube_h["cube"].remove()
+        cube_h["cube"] = server.scene.add_box(
+            "/cube", color=col, dimensions=size, opacity=0.7,
+            position=tuple(T[:3, 3]),
+            wxyz=tuple(jaxlie.SO3.from_matrix(T[:3, :3]).wxyz.tolist()))
+
+        lines.append(f"cube from the **{cube['source']}**"
+                     + ("" if cube["trusted"] else " — ⚠ fit not trusted"))
+        lines.append("")
+        lines.append("| link | clearance to cube |")
+        lines.append("|---|---|")
+        for d_, n in body[:4]:
+            flag = " ⛔" if d_ < m else " ⚠" if d_ < 2 * m else ""
+            lines.append(f"| `{n}` | {d_ * 1e3:.1f} mm{flag} |")
+        for d_, n in fingers[:2]:
+            lines.append(f"| `{n}` (finger) | {d_ * 1e3:.1f} mm |")
+        if not dist:
+            lines.append("| — | every link > 25 cm away |")
+        lines.append("")
+        lines.append(f"_GJK on the gate's convex hulls (exact for those "
+                     f"hulls), margin {m * 1e3:.0f} mm. Fingers are listed "
+                     f"apart: they are meant to touch the cube. The cube "
+                     f"colour follows the nearest NON-finger link: red "
+                     f"inside the margin, amber inside 2x._")
+        cube_md.content = "\n".join(lines)
 
     def apply_sliders(_=None) -> None:
         ## Touching a slider takes manual control. Without this the live
@@ -688,7 +796,13 @@ def main() -> None:
             fs.value = 0 if fs.value >= fs.max else fs.value + 1
             time.sleep(0.04)
         else:
-            time.sleep(0.1)
+            ## Not live: the arms only redraw on a slider change, but the
+            ## cube moves on its own, so refresh it at a slower rate.
+            try:
+                update_cube(robot.forward_kinematics(q.astype(np.float32)))
+            except Exception as e:  # noqa: BLE001
+                print(f"  [cube] {type(e).__name__}: {e}")
+            time.sleep(0.25)
 
 
 if __name__ == "__main__":
