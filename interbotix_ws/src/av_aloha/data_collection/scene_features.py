@@ -25,8 +25,6 @@ Scene layout (transfer_flower, top_scene 640x480, blinds fixed):
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import cv2
 import numpy as np
 

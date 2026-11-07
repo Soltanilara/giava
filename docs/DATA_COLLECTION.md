@@ -75,8 +75,7 @@ and both the builder and the rollout import it from there.
 | `arm_config.py` | **the robot definition.** Arm names → driver name, model, joint names, EE link. All the named poses (`forward`, `rest`, `high`, `low`, `med`, `witness`, `forward_demo`, …) with the story of each in comments. |
 | `data_col_config.py` | `TeleopConfig` — every runtime knob. 47 KB, mostly because each value carries why it is that value. |
 | `paths.py` | where things are. Reach assets via `paths.ASSETS_DIR`, never `Path(__file__).parent / "assets"`. |
-| `collision_modes.py` | the `--collision sphere\|capsule\|gjk` and `--table on\|off` switches. **Must run before `study_ik` is imported** — both read config at module import. |
-| `jax_platform.py` | GPU/CPU backend selection, applied before any JAX import. |
+| `jax_platform.py` | GPU/CPU backend selection (`GIAVA_JAX_PLATFORM`), applied before any JAX import. |
 | `transform_utils.py` | SE(3) helpers. |
 
 ### Control
@@ -98,7 +97,7 @@ only a conservative distance.
 
 | file | what it is |
 |---|---|
-| `capsule_gate.py` | inter-arm gate. Coarse capsules by default; `GIAVA_CAPSULE_GATE_FINE=1` promotes near-misses to exact GJK. |
+| `capsule_gate.py` | inter-arm gate, always on. Coarse capsules first; any pair they flag is re-checked with exact GJK on the convex hulls. |
 | `gjk.py` | the exact convex distance algorithm. Iterative, data-dependent branching, no useful gradient — which is exactly why it can be a gate and can never be an IK residual. |
 | `multi_capsule.py` | the fitted multi-capsule decomposition the gate uses. |
 | `table_gate.py` | the tabletop z-floor gate. **The one that actually fires** — inter-arm blocks are rare in single-arm work, table blocks are routine. |

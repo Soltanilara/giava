@@ -29,8 +29,8 @@ Notes for this integration:
 - Runs on the GPU by default (jax_platform.py).  The study's "CPU is faster"
   result was measured on the BARE pose solver; this one carries the
   180-sphere self-collision cost and the tabletop term, which is the regime
-  where the arithmetic outweighs kernel-launch overhead.  `--jax cpu` (or
-  GIAVA_JAX_PLATFORM=cpu) restores the studied configuration, and the backend
+  where the arithmetic outweighs kernel-launch overhead.  GIAVA_JAX_PLATFORM=cpu
+  restores the studied configuration, and the backend
   that actually initialised is printed at construction -- CUDA falls back to
   CPU silently otherwise.
 """
@@ -42,7 +42,7 @@ import os
 ## Backend selection, before ANY jax import below (jaxlie pulls it in).
 ## GPU-first -- see jax_platform.py for why the study's CPU result does not
 ## carry over to the collision-carrying solver this file actually builds.
-## `--jax cpu` on the entry point, or GIAVA_JAX_PLATFORM=cpu, restores it.
+## GIAVA_JAX_PLATFORM=cpu restores it.
 try:
     from .jax_platform import apply as _jax_apply
 except ImportError:
@@ -78,8 +78,7 @@ if str(_IK) not in sys.path:
 import jaxlie  # noqa: E402
 from yourdfpy import URDF  # noqa: E402
 
-from collision_models import (pruned_sphere_collision,  # noqa: E402
-                              pruned_tight_capsule_collision)
+from collision_models import pruned_sphere_collision  # noqa: E402
 from table_collision import table_halfspace, table_robot_collision  # noqa: E402
 from variants import ComboIK  # noqa: E402
 
@@ -218,34 +217,21 @@ CENTERING_W = _env("GIAVA_IK_CENTERING_W", 0.5)
 COLLISION_W = _env("GIAVA_IK_COLLISION_W", 100.0)
 COLLISION_MARGIN = _env("GIAVA_IK_COLLISION_MARGIN", 0.020)  # m
 
-## Which geometry the SOLVER's soft collision cost feels.
-##
-##   sphere   (default) the studied deployment model: 180 inscribed spheres,
-##            corpus-pruned pairs.  0.60 mm clean p95, 5.2 ms mean solve.
-##   capsule  the circumscribed long-axis capsule fit.  The study measured
-##            59-76 mm hand-jerk, 33 % non-convergence and 43 ms solves at
-##            these exact settings ON CPU SIM over the frozen suite -- it is
-##            switchable here so that verdict can be FELT on the real arms
-##            rather than inherited from sim.  Expect the solver to shy away
-##            from close approaches much earlier (the capsules are fat), and
-##            watch ik_overruns in the episode stats: 43 ms against a 20 ms
-##            budget at 50 Hz means dropped ticks.
+## The solver's collision geometry is the studied 180-sphere model (inscribed,
+## corpus-pruned pairs).  The circumscribed capsule fit was tried as a solver
+## residual and rejected (59-76 mm hand-jerk, 33 % non-convergence, 43 ms
+## solves); it lives on only as the hard gate's geometry in capsule_gate.py.
 ##
 ## This is the COST the solver trades against pose tracking, not a guarantee.
 ## The hard inter-arm guarantee is capsule_gate.py, which runs on the final
-## clamped command regardless of what is selected here.
-COLLISION_MODEL = os.environ.get("GIAVA_IK_COLLISION_MODEL", "sphere")
+## clamped command.
 
-## Tabletop world-collision (table_collision.py). HARDWARE-VALIDATED
+## Tabletop world-collision (table_collision.py), always on.  HARDWARE-VALIDATED
 ## 2026-09-09 on the real arms -- the tabletop behaviour was confirmed to be
 ## what was intended.  What has still NOT been run is a Phase-9-style
 ## margin x weight sweep, unlike every other weight above, so these numbers
-## are a validated working point rather than a tuned optimum.  OFF by default; opt in per-run with
-##     GIAVA_IK_TABLE_ENABLE=1 python data_collection.py
-## and inspect it in ik/study/view_table_collision.py before trusting it on
-## hardware.  Margin/weight default to the self-collision winner's values as
-## a starting point only.
-TABLE_ENABLE = os.environ.get("GIAVA_IK_TABLE_ENABLE", "0") == "1"
+## are a validated working point rather than a tuned optimum.  Margin/weight
+## default to the self-collision winner's values.
 TABLE_W = _env("GIAVA_IK_TABLE_W", 100.0)
 TABLE_MARGIN = _env("GIAVA_IK_TABLE_MARGIN", 0.020)  # m
 TABLE_Z = _env("GIAVA_IK_TABLE_Z", 0.0)  # m, world frame -- same convention
@@ -272,22 +258,24 @@ STUDY_DT = 0.02
 
 def describe_weights() -> str:
     """One-line summary, printed at startup so the deployed values are logged."""
-    table = (
-        f" table=hw-validated,w={TABLE_W:g},margin={TABLE_MARGIN * 1e3:g}mm,"
-        f"z={TABLE_Z * 1e3:g}mm"
-        if TABLE_ENABLE else ""
-    )
     return (
         f"pos={POS_W:g} ori={ORI_W:g} "
         f"pos_mid={POS_W_MIDDLE:g} ori_mid={ORI_W_MIDDLE:g} smoothing={SMOOTHING_W:g} "
-        f"centering={CENTERING_W:g} collision={COLLISION_W:g}"
-        f"[{COLLISION_MODEL}] "
-        f"margin={COLLISION_MARGIN * 1e3:g}mm max_iter={MAX_ITERATIONS}{table}"
+        f"centering={CENTERING_W:g} collision={COLLISION_W:g}[sphere] "
+        f"margin={COLLISION_MARGIN * 1e3:g}mm max_iter={MAX_ITERATIONS}"
+        f" table=w={TABLE_W:g},margin={TABLE_MARGIN * 1e3:g}mm,"
+        f"z={TABLE_Z * 1e3:g}mm"
     )
 
 
 class CoupledStudyIK:
-    """Drop-in coupled solver for the data collection loop."""
+    """Drop-in coupled solver for the data collection loop.
+
+    ALWAYS ALL THREE ARMS, whatever mode the caller runs: the self-collision
+    cost and the gates are statements about the robot, not about the arms one
+    session happens to drive.  Arms with no target in a tick hold `prev_q`
+    (see solve), so a single-arm caller gets avoidance against the other two
+    for free, provided it seeded their joints with where they actually are."""
 
     def __init__(
         self,
@@ -312,19 +300,7 @@ class CoupledStudyIK:
         self.waist_urdf_offset = float(np.pi - waist_driver_shift)
         self.robot = robot
         urdf = URDF.load(urdf_path)
-        if COLLISION_MODEL == "sphere":
-            robot_coll = pruned_sphere_collision(urdf, _IK / "study" / "results")
-        elif COLLISION_MODEL == "capsule":
-            robot_coll = pruned_tight_capsule_collision(urdf)
-            print("[study_ik] SOLVER COLLISION = CAPSULE (hardware trial). "
-                  "Sim verdict at these settings: 59-76 mm hand-jerk, 33% "
-                  "nonconvergence, 43 ms solves. Watch ik_overruns; "
-                  "GIAVA_IK_COLLISION_MODEL=sphere restores the deployed "
-                  "model.")
-        else:
-            raise ValueError(
-                f"GIAVA_IK_COLLISION_MODEL must be sphere|capsule, got "
-                f"'{COLLISION_MODEL}'")
+        robot_coll = pruned_sphere_collision(urdf, _IK / "study" / "results")
         self._link_idx = np.asarray(
             [robot.links.names.index(ee_links[a]) for a in ARM_ORDER],
             dtype=np.int32,
@@ -353,15 +329,10 @@ class CoupledStudyIK:
             "smoothing": SMOOTHING_W * STUDY_DT / max(control_dt, 1e-6),
             "centering": CENTERING_W,
             "collision": COLLISION_W,
+            "table": TABLE_W,
         }
-        table_coll, table_geom = None, None
-        if TABLE_ENABLE:
-            extras["table"] = TABLE_W
-            table_coll = table_robot_collision(urdf, _IK / "study" / "results")
-            table_geom = table_halfspace(TABLE_Z)
-            print("[study_ik] TABLE COLLISION ENABLED -- hardware-validated "
-                  "2026-09-09 on the real arms; not swept "
-                  "(see ik/table_collision.py).")
+        table_coll = table_robot_collision(urdf, _IK / "study" / "results")
+        table_geom = table_halfspace(TABLE_Z)
         self._ik = ComboIK(
             robot,
             tuple(ee_links[a] for a in ARM_ORDER),
@@ -425,11 +396,9 @@ class CoupledStudyIK:
         """Minimum signed clearance [m] of the SOLVER's collision model at a
         DRIVER configuration.
 
-        Positive = separation, negative = overlap.  Interpretation depends on
-        GIAVA_IK_COLLISION_MODEL: the sphere fit is INSCRIBED (optimistic by
-        up to ~18 mm on true contacts -- why the cost activates at margin
-        20 mm rather than zero); the capsule fit is CIRCUMSCRIBED (a negative
-        reading does not necessarily mean the meshes touch)."""
+        Positive = separation, negative = overlap.  The sphere fit is
+        INSCRIBED (optimistic by up to ~18 mm on true contacts -- why the
+        cost activates at margin 20 mm rather than zero)."""
         q_urdf = self.driver_to_urdf(q_driver)
         d = self.robot_coll.compute_self_collision_distance(
             self.robot, np.asarray(q_urdf, dtype=np.float32)
@@ -482,38 +451,3 @@ class CoupledStudyIK:
         self.last_solve_ms = res.solve_ms
         self.last_iterations = res.iterations
         return self.urdf_to_driver(res.q, ref_driver=prev_q)
-
-
-def build_study_ik(robot, control_dt: float = STUDY_DT,
-                   waist_driver_shift: float = 0.0,
-                   urdf_path: Optional[str] = None,
-                   max_iterations: int = MAX_ITERATIONS) -> "CoupledStudyIK":
-    """The deployed solver, built from arm_config — one call, no weights to pass.
-
-    This exists because "which weights?" is the question that produced three
-    different IK solvers in this directory, all of them called from teleop
-    loops, none of them agreeing.  Every weight the study validated lives in
-    the module constants above; the only things a caller legitimately knows are
-    its control period and the middle waist's re-clock shift, so those are the
-    only things this takes.
-
-    ALWAYS ALL THREE ARMS, whatever mode the caller runs.  The self-collision
-    cost and the gates are statements about the robot, not about the arms one
-    session happens to drive: leaving an arm out of the problem does not make
-    it leave the workspace.  Arms with no target in a given tick hold the
-    configuration in `prev_q` (CoupledStudyIK.solve), so a single-arm caller
-    passes one target and gets collision avoidance against the other two for
-    free -- provided it seeded their joints with where they actually are.
-
-    Returns a CoupledStudyIK; call `.solve(prev_q, {arm: (pos, wxyz)})` with
-    DRIVER-coordinate joints, exactly as data_collection.py does."""
-    from arm_config import ARM_CONFIG as _AC
-    from arm_config import URDF_PATH as _UP
-    return CoupledStudyIK(
-        robot,
-        urdf_path or _UP,
-        ee_links={a: _AC[a]["ee_link"] for a in ARM_ORDER},
-        control_dt=control_dt,
-        max_iterations=max_iterations,
-        waist_driver_shift=waist_driver_shift,
-    )

@@ -42,7 +42,7 @@ class SessionStats:
     t_start: float = None
     frames_added: int = 0
     ## Frames dropped BEFORE teleop was first enabled in this episode
-    ## (GIAVA_RECORD_GATE=teleop).  These are the operator walking from the
+    ## (the record gate, always on).  These are the operator walking from the
     ## keyboard back to the controllers: the arm parked at the reset pose,
     ## action == reset pose, repeated.  Recording them makes the reset pose
     ## the single most common action in the dataset and teaches a policy to
@@ -106,20 +106,9 @@ class SessionStats:
     sync_spreads: list[float] = field(default_factory=list)
     cmd: list[float] = field(default_factory=list)
     overruns: int = 0
-    ## Which collision configuration produced this session (collision_modes.py).
-    collision_mode: str = "unknown"
-    ## Whether tabletop avoidance was on for this session (--table).
-    table_mode: str = "unknown"
 
 def reset_episode_log(active_cameras, active_arms):
     stats = SessionStats()
-    ## Stamp the collision configuration on every episode, from the
-    ## environment collision_modes.select() populated at startup. Done here
-    ## rather than at the call sites so no future one can forget: an
-    ## episode's feel is uninterpretable without knowing which model
-    ## produced it.
-    stats.collision_mode = _os.environ.get("GIAVA_COLLISION", "unknown")
-    stats.table_mode = _os.environ.get("GIAVA_TABLE", "unknown")
 
     ## WALL-CLOCK START, so the episode's ACHIEVED rate can be measured rather
     ## than assumed.  The recorded `fps` is round(1/control_dt) -- a TARGET.
@@ -236,8 +225,6 @@ def episode_stats_summary(stats):
         "capsule_gate_scaled": stats.capsule_gate_scaled,
         "table_gate_blocks": stats.table_gate_blocks,
         "table_gate_scaled": stats.table_gate_scaled,
-        "collision_mode": stats.collision_mode,
-        "table_mode": stats.table_mode,
         "loop_s": _dist(stats.loop),
         "headset_s": _dist(stats.headset),
         "ik_solve_ms": _dist(stats.ik_solve_ms),
@@ -412,20 +399,12 @@ def log_episode_info(episode_idx, episode_stats):
         ])
     if episode_stats.clamp_saturated_ticks:
         msg.append(f"clamp_saturated={episode_stats.clamp_saturated_ticks}")
-    ## Lead with the collision configuration: an episode's feel is only
-    ## interpretable against the model that produced it.
-    _cm = getattr(episode_stats, "collision_mode", None)
-    if _cm and _cm != "unknown":
-        msg.append(f"collision={_cm}")
     if episode_stats.capsule_gate_blocks:
         msg.append(f"capsule_gate_blocks={episode_stats.capsule_gate_blocks}")
     if episode_stats.capsule_gate_scaled:
         msg.append(
             f"capsule_gate_scaled={episode_stats.capsule_gate_scaled}"
             f"(min step {episode_stats.capsule_gate_min_alpha * 100:.0f}%)")
-    _tm = getattr(episode_stats, "table_mode", None)
-    if _tm and _tm not in ("unknown", "off"):
-        msg.append(f"table={_tm}")
     if episode_stats.table_gate_blocks:
         msg.append(f"table_gate_blocks={episode_stats.table_gate_blocks}")
     if episode_stats.table_gate_scaled:

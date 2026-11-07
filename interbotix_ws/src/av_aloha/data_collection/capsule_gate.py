@@ -59,12 +59,13 @@ servos to track perfectly, which they measurably do not.
 
 CONFIG (env, same convention as study_ik)
 =========================================
-    GIAVA_CAPSULE_GATE          1 (default) | 0 -- master switch
     GIAVA_CAPSULE_GATE_MARGIN   metres, default 0.025
-    GIAVA_CAPSULE_GATE_SCOPE    inter (default) | all
-                                'all' adds intra-arm NON-ADJACENT pairs
-                                (the study's pruned pair set); expect it to
-                                fire in tight folds -- diagnostic use only.
+    (per-class margins below have their own variables)
+
+The gate is always built and always escalates to the GJK fine tier; the
+only constructor knobs beyond the margins are `scope` ('inter' | 'all',
+the latter adds intra-arm non-adjacent pairs for diagnostics) and `fine`,
+both used by debug/capsule_gate_view.py and nowhere else.
 """
 
 from __future__ import annotations
@@ -73,7 +74,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import jax
 import numpy as np
@@ -83,9 +84,7 @@ for _p in (str(_HERE), str(_HERE.parent / "ik")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-GATE_ENABLED = os.environ.get("GIAVA_CAPSULE_GATE", "1") == "1"
 GATE_MARGIN = float(os.environ.get("GIAVA_CAPSULE_GATE_MARGIN", "0.025"))
-GATE_SCOPE = os.environ.get("GIAVA_CAPSULE_GATE_SCOPE", "inter")
 
 ## A single margin for the whole robot is wrong, and the handover case is
 ## what makes it obvious.
@@ -240,7 +239,7 @@ def _is_gripper(link_name: str) -> bool:
 
 def _is_camera(link_name: str) -> bool:
     return link_name in CAMERA_LINKS
-## Fine tier ON by default, because GJK made it free.
+## Fine tier always on, because GJK made it free.
 ##
 ## The first fine tier fitted capsules to the convex pieces and cost 16 ms
 ## at the boundary -- too slow, and it recovered only 5 mm of reach because
@@ -256,8 +255,8 @@ def _is_camera(link_name: str) -> bool:
 ## asks -- "is the separation at least the margin" -- and its duality
 ## bracket settles that in one or two iterations for all but the pairs
 ## straddling the margin.  Exactness is only paid for where it changes the
-## answer.  Set GIAVA_CAPSULE_GATE_FINE=0 for the coarse-only behaviour.
-GATE_FINE = os.environ.get("GIAVA_CAPSULE_GATE_FINE", "1") == "1"
+## answer.  (debug/capsule_gate_view.py --coarse shows the coarse-only
+## behaviour for comparison.)
 ## Time box for fine-tier escalation inside one gate call, milliseconds.
 ## When the budget is spent the remaining samples keep their COARSE
 ## verdict, which is more restrictive -- so a timeout costs reach, never
@@ -286,9 +285,8 @@ class CapsuleGate:
     """Inter-arm capsule distance check, jitted once, ~sub-ms per call."""
 
     def __init__(self, robot, urdf, margin: float = GATE_MARGIN,
-                 scope: str = GATE_SCOPE, fine: bool = GATE_FINE):
+                 scope: str = "inter", fine: bool = True):
         import jax
-        import jax.numpy as jnp
 
         from collision_models import pruned_tight_capsule_collision
         from pyroki.collision import RobotCollision
@@ -1090,12 +1088,8 @@ class CapsuleGate:
                    "apart than they could physically pass."))
 
 
-def build_gate(robot, urdf) -> Optional[CapsuleGate]:
-    """The gate, or None when disabled -- never half-built."""
-    if not GATE_ENABLED:
-        print("[capsule_gate] DISABLED via GIAVA_CAPSULE_GATE=0 -- inter-arm "
-              "safety rests on the solver's soft sphere cost alone")
-        return None
+def build_gate(robot, urdf) -> CapsuleGate:
+    """The deployed gate: default margins, inter-arm scope, fine tier on."""
     gate = CapsuleGate(robot, urdf)
     print(f"[capsule_gate] {gate.describe()}")
     return gate

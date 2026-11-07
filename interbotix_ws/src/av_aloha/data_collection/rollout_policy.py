@@ -71,7 +71,6 @@ from robot_control import (
     create_and_configure_robots,
     get_pose,
     move_arms_together,
-    move_to_named_poses,
 )
 
 

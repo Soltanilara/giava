@@ -9,8 +9,6 @@ it themselves they drifted into disagreeing.
     GIAVA_JAX_PLATFORM=cpu              force CPU
     GIAVA_JAX_PLATFORM=cuda             GPU only -- fail loudly if absent
 
-or per run:  python data_collection.py --jax cpu
-
 GPU is the default even though ik_study measured CPU faster: that measurement
 was on the BARE pose solver (three SE3 residuals), where kernel-launch
 overhead dominates.  The deployed solver carries the 180-sphere self-collision
@@ -24,7 +22,7 @@ stays invisible -- so describe() reports the device actually in use.
 from __future__ import annotations
 
 import os
-from typing import List, Optional
+from typing import Optional
 
 ## Presets -> the JAX_PLATFORMS priority list jax consumes.
 PLATFORMS = {
@@ -37,13 +35,12 @@ DEFAULT = "gpu"
 
 
 def apply(default: Optional[str] = None) -> str:
-    """Set JAX_PLATFORMS from the environment only -- no argv parsing.
+    """Set JAX_PLATFORMS from GIAVA_JAX_PLATFORM (or `default`).
 
-    For LIBRARY modules (study_ik and friends) that are imported rather than
-    run: they must not consume `--jax` from sys.argv, but they still have to
-    put the variable in place in case they are the first thing to reach jax.
-    `select()` calls this after resolving the flag, so an entry point that
-    parses the flag and a library that only reads the environment agree."""
+    Library modules (study_ik and friends) call this at import so the
+    variable is in place whichever module is the first to reach jax.
+    Entry points call it too (before their own jax-touching imports), so
+    there is exactly one place the variable is decided."""
     name = str(os.environ.get("GIAVA_JAX_PLATFORM", default or DEFAULT)).strip().lower()
     if name not in PLATFORMS:
         print(f"[jax] ignoring unknown GIAVA_JAX_PLATFORM={name!r}; using {DEFAULT}")
@@ -66,24 +63,6 @@ def apply(default: Optional[str] = None) -> str:
         os.environ["JAX_EXPLAIN_CACHE_MISSES"] = "1"
     os.environ["GIAVA_JAX_PLATFORM"] = name
     return name
-
-
-def select(argv: Optional[List[str]] = None, default: Optional[str] = None) -> str:
-    """Read `--jax X` / GIAVA_JAX_PLATFORM and apply it to os.environ.
-
-    MUST run before jax is imported anywhere.  An explicit JAX_PLATFORMS in
-    the environment always wins -- that is the documented escape hatch."""
-    from collision_modes import take_option
-
-    name = take_option(
-        "jax", argv,
-        os.environ.get("GIAVA_JAX_PLATFORM", default or DEFAULT))
-    name = str(name).strip().lower()
-    if name not in PLATFORMS:
-        raise SystemExit(
-            f"--jax must be one of {sorted(PLATFORMS)}, got '{name}'")
-    os.environ["GIAVA_JAX_PLATFORM"] = name
-    return apply(name)
 
 
 def describe() -> str:

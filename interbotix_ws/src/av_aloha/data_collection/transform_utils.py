@@ -80,32 +80,6 @@ def quat2mat(quaternion):
 
 
 @jit(float64[:](float64[:]), nopython=True, fastmath=True, cache=True)
-def quat2axisangle(quat):
-    # https://github.com/ARISE-Initiative/robosuite/blob/master/robosuite/utils/transform_utils.py
-    """
-    Converts quaternion to axis-angle format.
-    Returns a unit vector direction scaled by its angle in radians.
-
-    Args:
-        quat (np.array): (x,y,z,w) vec4 float angles
-
-    Returns:
-        np.array: (ax,ay,az) axis-angle exponential coordinates
-    """
-    # clip quaternion
-    if quat[3] > 1.0:
-        quat[3] = 1.0
-    elif quat[3] < -1.0:
-        quat[3] = -1.0
-
-    den = np.sqrt(1.0 - quat[3] * quat[3])
-    if np.isclose(den, 0.0):
-        # This is (close to) a zero degree rotation, immediately return
-        return np.zeros(3)
-
-    return (quat[:3] * 2.0 * math.acos(quat[3])) / den
-
-@jit(float64[:](float64[:]), nopython=True, fastmath=True, cache=True)
 def axisangle2quat(vec):
     # https://github.com/ARISE-Initiative/robosuite/blob/master/robosuite/utils/transform_utils.py
     """
@@ -202,7 +176,6 @@ def session_yaw_remap(head_pose, base_remap):
     return np.asarray(base_remap, dtype=float) @ W
 
 
-
 @jit(float64[:,:](float64[:,:]), nopython=True, fastmath=True, cache=True)
 def align_rotation_to_z_axis(matrix):     
     # Get the current z-axis of the quaternion
@@ -248,105 +221,6 @@ def transform_coordinates(current_pose, current_frame, target_frame):
     new_pose = np.dot(target_frame, offset_matrix)
     return new_pose
 
-@jit(nopython=True, fastmath=True, cache=True)
-def skew_sym(x):
-    """ convert 3D vector to skew-symmetric matrix form """
-    x1, x2, x3 = x.ravel()
-    return np.array([
-        [0, -x3, x2],
-        [x3, 0, -x1],
-        [-x2, x1, 0]
-    ])
-
-@jit(nopython=True, fastmath=True, cache=True)
-def exp2rot(w, theta):
-    """Matrix exponential of rotations (Rodrigues' Formula)
-
-    Convert exponential coordinates to rotation matrix 
-    """
-    ss_w = skew_sym(w)
-    R = np.eye(3) + np.sin(theta) * ss_w + (1-np.cos(theta)) * np.dot(ss_w, ss_w)
-    return R
-
-@jit(nopython=True, fastmath=True, cache=True)
-def exp2mat(w, v, theta):
-    """Matrix exponential of rigid-body motions
-    
-    Convert exponential coordinates to transformation matrix
-    """
-    
-    w_norm = np.linalg.norm(w)
-    v_norm = np.linalg.norm(v)
-    
-    if np.isclose(w_norm, 0):
-        assert np.isclose(v_norm, 1), 'norm(v) must be 1'
-        new_v = v.ravel() * theta
-        return np.vstack((
-            np.hstack((
-                exp2rot(w, theta), new_v[:,np.newaxis]
-            )),
-            np.array([[0, 0, 0, 1]]),
-        ))
-    
-    assert np.isclose(w_norm, 1), 'norm(w) must be 1'
-    
-    ss_w = skew_sym(w)
-    new_v = (np.eye(3)*theta + (1-np.cos(theta))*ss_w + (theta-np.sin(theta))*np.dot(ss_w, ss_w)).dot(v)
-    return np.vstack((
-        np.hstack((
-            exp2rot(w, theta), new_v[:,np.newaxis]
-        )),
-        np.array([[0, 0, 0, 1]]),
-    ))
-
-@jit(nopython=True, fastmath=True, cache=True)
-def limit_pose(current_xpos, current_xmat, target_xpos, target_xmat, max_pos_diff=0.1, max_rot_diff=0.1):
-    # Calculate position difference
-    pos_diff = target_xpos - current_xpos
-    pos_diff_norm = np.linalg.norm(pos_diff)
-
-    # Limit position difference
-    if pos_diff_norm > max_pos_diff:
-        pos_diff = (pos_diff / pos_diff_norm) * max_pos_diff
-
-    limited_xpos = current_xpos + pos_diff
-
-    # Calculate rotation difference
-    relative_xmat = np.ascontiguousarray(target_xmat) @ np.linalg.inv(np.ascontiguousarray(current_xmat))
-    relative_rotvec = quat2axisangle(mat2quat(relative_xmat))
-    rot_diff_angle = np.linalg.norm(relative_rotvec)
-
-    # Limit rotation difference
-    if rot_diff_angle > max_rot_diff:
-        limited_relative_xmat = quat2mat(axisangle2quat(relative_rotvec * (max_rot_diff / rot_diff_angle)))
-        limited_xmat = np.ascontiguousarray(limited_relative_xmat) @ np.ascontiguousarray(current_xmat)
-    else:
-        limited_xmat = target_xmat
-
-    return limited_xpos, limited_xmat
-
-@jit(nopython=True, fastmath=True, cache=True)
-def adjoint(T):
-    """ adjoint representation of transformation """
-    R = T[:3, :3]
-    p = T[:3, 3]
-    pR = np.dot(skew_sym(p), np.ascontiguousarray(R))
-
-    ret = np.zeros((6, 6))
-    ret[:3, :3] = R
-    ret[3:, 3:] = R
-    ret[3:, :3] = pR
-
-    return ret
 
 def quat_xyzw_to_wxyz(q_xyzw):
     return np.array([q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=float)
-
-def matrix_to_pose7(T):
-    pos = T[:3, 3].astype(np.float32)
-    quat_xyzw = R.from_matrix(T[:3, :3]).as_quat().astype(np.float32)
-    quat_wxyz = np.array(
-        [quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]],
-        dtype=np.float32,
-    )
-    return np.concatenate([pos, quat_wxyz], axis=0)

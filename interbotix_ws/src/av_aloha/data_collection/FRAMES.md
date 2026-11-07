@@ -70,5 +70,7 @@ Expected motions after the fix, from the operator seat:
 | yaw left/right | camera yaws about vertical |
 | nod up/down | camera pitches |
 
-To verify empirically: run with `GIAVA_DEBUG_HEAD=1` and move your head along
-one axis at a time; it prints `d_headset -> d_robot` at ~2 Hz.
+To verify empirically, move your head along one axis at a time and watch
+which robot axis the camera arm moves on.  (The `d_headset -> d_robot`
+printout that used to sit behind `GIAVA_DEBUG_HEAD` is gone; add a
+temporary print after `compute_camera_arm_target` if you need numbers.)

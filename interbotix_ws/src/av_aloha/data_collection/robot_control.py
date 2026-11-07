@@ -20,10 +20,9 @@ import time
 import numpy as np
 from interbotix_xs_modules.arm import InterbotixManipulatorXS
 
-from arm_config import ARM_CONFIG, DEFAULT_RESET_POSE, POSES, URDF_PATH
+from arm_config import ARM_CONFIG, DEFAULT_RESET_POSE, POSES
 from robot_kinematics import build_robot_model, compute_fk_and_ee  # noqa: F401
-from data_col_config import ARM_MODES
-from gripper import configure_gripper, command_gripper
+from gripper import configure_gripper
 
 
 def quiet_solver_logs():
@@ -81,9 +80,6 @@ def resolve_cruise_speed(explicit=None):
         return _SERVO_V_CAP * MOVE_SPEED_FRAC, f"{MOVE_SPEED_FRAC:.0%} of the measured servo cap"
     return MOVE_SPEED_FALLBACK, "default (servo cap not measured yet)"
 
-
-REPLAY_MAX_JOINT_STEP_LR = np.array([0.06, 0.06, 0.08, 0.12, 0.12, 0.14], dtype=float)
-REPLAY_MAX_JOINT_STEP_M = np.array([0.06, 0.06, 0.08, 0.12, 0.12, 0.14, 0.16], dtype=float)
 
 ## THE SDK BANNER.  InterbotixRobotXSCore and InterbotixArmXSInterface print
 ## six unconditional lines per arm from their constructors (core.py:60,
@@ -745,12 +741,6 @@ def stop_robots(robots):
     for bot in robots.values():
         stop_arm(bot)
 
-# Set gripper position directly.
-def set_gripper(bot, position):
-    if not hasattr(bot, "gripper"):
-        return
-
-    command_gripper(bot, float(position))
 
 # Send a joint command during dataset replay.
 # Returns the commanded joint vector so replay.py can compute tracking error.
@@ -841,22 +831,6 @@ def torque_off(bot):
     if hasattr(bot, "gripper"):
         bot.dxl.robot_torque_enable("single", "gripper", False)
 
-def safe_move_arm_joints(bot, target_q, total_time=3.0, step_time=0.25, accel_ratio=0.35):
-    n = len(bot.arm.group_info.joint_names)
-    current_q = np.array(bot.dxl.joint_states.position[:n], dtype=float)
-    target_q = np.array(target_q, dtype=float)
-    max_step = np.array([0.05, 0.05, 0.06, 0.10, 0.10, 0.12], dtype=float)
-
-    delta = target_q - current_q
-    n_steps = int(np.ceil(np.max(np.abs(delta) / max_step)))
-    n_steps = max(n_steps, int(np.ceil(total_time / step_time)), 1)
-
-    waypoints = np.linspace(current_q, target_q, n_steps + 1)[1:]
-    move_t = step_time
-    accel_t = min(accel_ratio * move_t, 0.5 * move_t)
-
-    for q_cmd in waypoints:
-        bot.arm.set_joint_positions(q_cmd.tolist(), moving_time=move_t, accel_time=accel_t, blocking=True)
 
 ## THE MIDDLE WAIST'S DRIVER FRAME.
 ##
@@ -987,4 +961,3 @@ def get_pose(arm_name, pose_name):
         ## untouched.
         pose[0] = (pose[0] + np.pi) % (2 * np.pi) - np.pi
     return pose
-

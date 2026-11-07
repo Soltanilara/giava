@@ -140,9 +140,6 @@ def clamp_angular_step(target_rot, prev_target_rot, max_step):
     return R.from_rotvec(step * (max_step / ang)).as_matrix() @ prev_target_rot
 
 
-def quat_xyzw_to_wxyz(q_xyzw):
-    return np.array([q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=float)
-
 @dataclass
 class TeleopConfig:
     # Control rate + scales can be set from command line without code edits:
@@ -359,9 +356,8 @@ class CommandKinematicsState:
     T_cmd: dict[str, np.ndarray] = field(default_factory=dict)
 
 # Initializes the teleoperation session state for the active arms based on the current controller poses 
-# and commanded kinematics. session_yaw_remap and HEAD_LOCAL_FWD live in transform_utils (the shared
-# frame-math helper) and are re-exported here for the teleop call sites.
-from transform_utils import HEAD_LOCAL_FWD, session_yaw_remap  # noqa: F401
+# and commanded kinematics.  The frame-math helpers live in transform_utils.
+from transform_utils import quat_xyzw_to_wxyz, session_yaw_remap
 
 
 def anchor_arm_state(state_arm, controller_pose, cmd_pose, head_pose=None, base_remap=None):
@@ -770,11 +766,3 @@ class LinkGuard:
                 return False, {arm: False for arm in arm_active}
 
         return button_pressed, arm_active
-
-
-## Cached per robot model: CoupledStudyIK JIT-compiles on construction (a few
-## seconds), so building one per call inside a control loop would be a
-## multi-second stall every tick.  Keyed by id(robot) because that is what the
-## compiled solver is specialised to.
-_STUDY_IK_CACHE = {}
-_STUDY_IK_NOTICE = [False]

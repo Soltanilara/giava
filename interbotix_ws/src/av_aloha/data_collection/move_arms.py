@@ -1,10 +1,9 @@
-import numpy as np
 import rospy
 
 import argparse
 import sys
 
-from arm_config import ARM_CONFIG
+from arm_config import ARM_CONFIG, POSES
 from robot_control import (
     create_and_configure_robots,
     move_arms_together,
@@ -16,8 +15,6 @@ from data_col_config import ARM_MODES
 
 def parse_args():
     parser = argparse.ArgumentParser()
-
-    group = parser.add_mutually_exclusive_group()
 
     parser.add_argument(
         "--mode",
@@ -31,28 +28,12 @@ def parse_args():
         help="skip the live-session check and move anyway",
     )
 
-    group.add_argument(
-        "--high",
-        action="store_true",
-        help="Move to high reset pose",
-    )
-
-    group.add_argument(
-        "--forward",
-        action="store_true",
-        help="Move to forward-facing reset pose",
-    )
-
-    group.add_argument(
-        "--rest",
-        action="store_true",
-        help="Move to rest pose",
-    )
-
-    group.add_argument(
-        "--low",
-        action="store_true",
-        help="Move to lowered pose",
+    parser.add_argument(
+        "--pose",
+        default="forward",
+        metavar="NAME",
+        help="any named pose in arm_config.POSES (forward, high, rest, low, "
+             "witness, far_scene, ...); every arm in --mode must have it",
     )
 
     return parser.parse_args()
@@ -105,18 +86,19 @@ def main():
 
     # print(f"Read args: {args}")
 
-    pose_name = "forward"
-
-    if args.high:
-        pose_name = "high"
-    elif args.rest:
-        pose_name = "rest"
-    elif args.low:
-        pose_name = "low"
+    pose_name = args.pose
 
     # print(f"Read pose name: {pose_name}")
 
     arm_names = ARM_MODES[args.mode]
+
+    ## Check before connecting: get_pose() would otherwise only fail after the
+    ## arms were already configured.
+    missing = [a for a in arm_names if pose_name not in POSES[a]]
+    if missing:
+        sys.exit(f"[move_arms] pose {pose_name!r} is not defined for "
+                 f"{', '.join(missing)}; it exists for "
+                 f"{[a for a in POSES if pose_name in POSES[a]]}")
 
     if not args.force:
         _abort_if_actively_driven(arm_names)

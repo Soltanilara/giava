@@ -67,7 +67,6 @@ and raise the margin if it holds somewhere unexpected.
 
 CONFIG (env, same convention as capsule_gate)
 ==============================================
-    GIAVA_TABLE_GATE            1 (default) | 0 -- master switch
     GIAVA_TABLE_GATE_MARGIN     metres, default 0.020
     GIAVA_TABLE_GATE_MARGIN_FINGER  metres, default 0.008
     GIAVA_TABLE_GATE_Z          metres, default 0.0 (world frame, same
@@ -89,7 +88,6 @@ for _p in (str(_HERE), str(_HERE.parent / "ik")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-GATE_ENABLED = os.environ.get("GIAVA_TABLE_GATE", "1") == "1"
 ## 25 -> 20 mm on 2026-08-28.  Hardware: fingertips reach the table nicely
 ## (they run on GATE_MARGIN_FINGER, untouched), but a gripper YAWED flat to
 ## the table is governed by this structural margin and stopped ~30 mm up,
@@ -334,12 +332,8 @@ class TableGate:
                 f"arms; margin not swept.")
 
 
-def build_gate(robot, urdf) -> Optional[TableGate]:
-    """The gate, or None when disabled -- never half-built."""
-    if not GATE_ENABLED:
-        print("[table_gate] DISABLED via GIAVA_TABLE_GATE=0 -- table safety "
-              "rests on the solver's soft table cost alone (if enabled)")
-        return None
+def build_gate(robot, urdf) -> TableGate:
+    """The deployed gate, default margins."""
     gate = TableGate(robot, urdf)
     print(f"[table_gate] {gate.describe()}")
     return gate

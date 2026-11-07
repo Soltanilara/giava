@@ -58,7 +58,7 @@ costs.append(_smoothing_residual(joint_var, prev_q=q_init, scale=…))
 costs.append(_centering_residual(robot, joint_var, weight=…, joint_mask=arm))
 costs.append(pk.costs.self_collision_cost(robot, robot_coll, joint_var,
                                           margin=0.020, weight=100.0))
-costs.append(<table half-space cost>)                # if --table on
+costs.append(<table half-space cost>)                # always on
 ```
 
 Read that as five statements about what you want:
@@ -286,25 +286,21 @@ GATE                decides WHERE YOU STOP          needs no gradient
                                                     → cannot be an IK residual
 ```
 
-`--collision sphere|capsule|gjk` in `collision_modes.py` selects a *coherent
-configuration of both layers*, and prints exactly what it changed so a
-session's feel can be attributed correctly.  The mode is recorded in the
-episode log.
+The deployed configuration is fixed, not switchable: the 180-sphere model is
+the solver's soft cost, and the gate checks circumscribed capsules first and
+escalates to exact GJK on the convex hulls for any pair the capsules flag
+(measured to stop the arms 27 mm closer in real geometry than coarse capsules
+alone, while never touching).  The capsule-as-solver-cost variant was tried
+and rejected in the study (59-76 mm hand-jerk, 33 % non-convergence, 43 ms
+solves); the `--collision` switch that let it be re-selected was removed on
+2026-10-08, together with `--table`.
 
-- `sphere` — sphere solver cost, coarse-capsule gate.
-- `capsule` — capsule solver cost (the study rejected this in sim; the flag
-  exists so you can feel it), coarse-capsule gate.
-- `gjk` (**default**) — sphere solver cost, **exact GJK gate**: measured to
-  stop the arms 27 mm closer in real geometry while never touching.
-
-`--table on` (default) enables both halves of tabletop avoidance: the soft
-half-space cost in the solver and the hard z-floor gate.  **The table gate is
-the one that actually fires** — inter-arm blocks are rare in single-arm work,
-table blocks with a fingertip limiter are routine, and the failure it prevents
-(a gripper driven into the table through a 353:1 non-backdrivable gearbox)
-does not give way: it stalls and heats.  `--table off` prints a warning
-because a stale shell variable disarming it silently is exactly the failure
-mode to avoid.
+Tabletop avoidance is likewise always on, both halves: the soft half-space
+cost in the solver and the hard z-floor gate.  **The table gate is the one
+that actually fires** — inter-arm blocks are rare in single-arm work, table
+blocks with a fingertip limiter are routine, and the failure it prevents (a
+gripper driven into the table through a 353:1 non-backdrivable gearbox) does
+not give way: it stalls and heats.
 
 ---
 

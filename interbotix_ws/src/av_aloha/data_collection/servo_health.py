@@ -583,22 +583,6 @@ def summarize_profiles(per):
     return "velocity", (min(caps) if caps else 0), (min(accs) if accs else 0)
 
 
-def read_profile_mode(bot, arm: str):
-    """(mode, profile_velocity, profile_acceleration) a GROUP command must
-    satisfy.  mode is "time" | "velocity" | None (nothing answered).
-
-    Reads EVERY joint in the group and collapses them with
-    summarize_profiles(); see there for why a mixed group is velocity-based.
-
-    This exists so the control loop can ASK the hardware what profile it is
-    running instead of assuming.  The assumption was wrong on this robot for
-    months: the mode yamls request a velocity-based profile, while
-    `InterbotixArmXSInterface` only logs an objection and then writes
-    `moving_time * 1000` into Profile_Velocity as if it were milliseconds.
-    """
-    return summarize_profiles(read_profile_modes(bot, arm))
-
-
 def profile_limits(mode: str, pv: int, pa: int, moving_time: float):
     """What the servo's profile actually bounds, in SI units.
 

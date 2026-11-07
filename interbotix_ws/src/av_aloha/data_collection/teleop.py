@@ -28,15 +28,12 @@ OPTIONS
                                               the baseline, and every depth,
                                               by exactly that ratio -- with no
                                               effect on any quality number
-    --collision sphere|capsule|gjk            see collision_modes.py
-    --table on|off                            tabletop avoidance
-    --jax gpu|cpu                             solver backend, see jax_platform.py
 
 CONTROLS
     headset  X (left one)  = left arm     A (right one) = right arm
              Y (left two)  = camera arm   triggers      = grippers
              the camera arm also follows the head whenever a gripper arm is
-             being driven (GIAVA_MIDDLE_BUTTON=y to make Y the only way)
+             being driven
 
              --camera-source right  aims the camera arm with the RIGHT HAND
              instead: hold B (right two) and move your hand.  Holding your
@@ -54,47 +51,21 @@ CONTROLS
              , . convergence   - = zoom     (headset view only)
 """
 
+import argparse
 import os
 import sys
 import threading
 import time
 
-## Collision model selection MUST happen before study_ik and capsule_gate are
-## imported below: both read their configuration from the environment at module
-## import, so setting it later would silently do nothing while the startup
-## banner claimed otherwise.  Same ordering constraint, same reason, as
-## data_collection.py.  See collision_modes.py.
-from collision_modes import banner as _collision_banner
-from collision_modes import select as _collision_select
-from collision_modes import select_table as _table_select
-from collision_modes import take_option as _take_option
-from jax_platform import select as _jax_select
-
-COLLISION_MODE = _collision_select()
-TABLE_MODE = _table_select()
-JAX_PLATFORM = _jax_select()
+## JAX_PLATFORMS has to be in the environment before anything imports jax.
+## GIAVA_JAX_PLATFORM=gpu|cpu|cuda picks the backend; the default tries CUDA
+## and falls back to CPU.  See jax_platform.py.
+from jax_platform import apply as _jax_apply
+_jax_apply()
 
 from pathlib import Path  # noqa: E402
 
 import numpy as np  # noqa: E402
-
-# Diagnostic switches, identical in name and meaning to data_collection.py so
-# a habit learned there transfers (cheap when off).
-DEBUG_HEAD = os.environ.get("GIAVA_DEBUG_HEAD", "0") == "1"
-DEBUG_HANDS = os.environ.get("GIAVA_DEBUG_HANDS", "0") == "1"
-LOG_CLEARANCE = os.environ.get("GIAVA_LOG_CLEARANCE", "0") == "1"
-
-# See data_collection.py: "either" couples the camera arm to whichever gripper
-# arm is being driven; "y" parks it unless Y is held.
-MIDDLE_BUTTON = os.environ.get("GIAVA_MIDDLE_BUTTON", "either").strip().lower()
-if MIDDLE_BUTTON not in ("either", "y"):
-    print(f"[config] GIAVA_MIDDLE_BUTTON={MIDDLE_BUTTON!r} is not either|y; "
-          "using 'either'")
-    MIDDLE_BUTTON = "either"
-
-# See data_collection.py: OFF because on-hardware testing showed the gripper
-# arms chasing head motion with composition on.
-HANDS_HEAD_RELATIVE = os.environ.get("GIAVA_HANDS_HEAD_RELATIVE", "0") == "1"
 
 ## Which tracked device aims the camera arm.  "head" is the deployed behaviour
 ## and what the recorded datasets mean by active vision -- the gaze trajectory
@@ -163,7 +134,7 @@ from data_col_config import (
     start_teleop_session,
     stop_teleop_session,
 )
-from gripper import update_gripper, update_gripper_from_trigger
+from gripper import update_gripper_from_trigger
 from headset_link import make_headset
 from robot_control import (
     apply_profile_limits,
@@ -171,7 +142,6 @@ from robot_control import (
     command_state_is_stale,
     compute_fk_and_ee,
     create_and_configure_robots,
-    move_to_named_pose,
     move_to_named_poses,
     resolve_middle_waist_shift,
     reset_arms,
@@ -192,7 +162,7 @@ from servo_health import check_shadows as servo_check_shadows
 from servo_health import read_hardware_errors as servo_read_errors
 from servo_health import recover as servo_recover
 from servo_health import report as servo_report
-from study_ik import COLLISION_MARGIN, CoupledStudyIK
+from study_ik import CoupledStudyIK
 from transform_utils import pose2mat
 
 
@@ -400,17 +370,33 @@ def seed_inactive_arms(q, robot, arm_names):
 def main():
     if rospy is None:
         raise ImportError("rospy is required for teleoperation.")
-
-    ## Flags are consumed before the positional check, exactly as in
-    ## data_collection.py, so an unknown option is reported by name instead of
-    ## surfacing later as a confusing parse error.
-    mode = _take_option("mode", default=None)
     global CAM_SOURCE
-    CAM_SOURCE = str(_take_option("camera-source",
-                                  default=CAM_SOURCE)).strip().lower()
-    cameras_opt = str(_take_option("cameras", default="oak")).strip().lower()
-    capture_dir = _take_option("capture-dir", default=None)
-    board_opt = str(_take_option("board", default="9x6")).strip().lower()
+
+    ap = argparse.ArgumentParser(
+        prog="teleop.py",
+        description="Teleoperate the arms without recording.  Controls and "
+                    "the stereo-calibration workflow are in the module "
+                    "docstring.")
+    ap.add_argument("--mode", default=None, choices=sorted(ARM_MODES),
+                    help="which arms are live (default: ask)")
+    ap.add_argument("--camera-source", default=CAM_SOURCE,
+                    choices=("head", "left", "right"),
+                    help="what drives the camera arm (default %(default)s)")
+    ap.add_argument("--cameras", default="oak", choices=("oak", "none"),
+                    help="OAK stereo -> headset (default %(default)s)")
+    ap.add_argument("--capture-dir", default=None, metavar="PATH",
+                    help="where 's' writes raw stereo pairs")
+    ap.add_argument("--board", default="9x6", metavar="COLSxROWS",
+                    help="checkerboard INNER corners (default %(default)s)")
+    ap.add_argument("--square", type=float, default=0.02267, metavar="METRES",
+                    help="checkerboard square side -- MEASURE IT (default "
+                         "%(default)s; see the comment in main)")
+    args = ap.parse_args()
+    mode = args.mode
+    CAM_SOURCE = args.camera_source
+    cameras_opt = args.cameras
+    capture_dir = args.capture_dir
+    board_opt = str(args.board).strip().lower()
     ## Needed by the live `cal` command, which runs the real calibrator.
     ##
     ## MEASURE THIS, do not assume it.  The square size is the only physical
@@ -422,24 +408,8 @@ def main():
     ## error that no quality number in the output moved by.  0.02267 is the
     ## value whose baseline matches the ruler measurement behind
     ## camera_manager.OAK_EXPECTED_BASELINE_M.
-    square_m = float(_take_option("square", default=0.02267))
+    square_m = args.square
 
-    leftover = [a for a in sys.argv[1:] if a.startswith("-")]
-    if leftover:
-        raise SystemExit(
-            f"unrecognised option(s): {' '.join(leftover)}\n"
-            f"  usage: python teleop.py [--mode av|bimanual|left|right|middle]\n"
-            f"         [--camera-source head|left|right]\n"
-            f"         [--cameras oak|none] [--capture-dir PATH] "
-            f"[--board COLSxROWS]\n"
-            f"         [--collision sphere|capsule|gjk] [--table on|off] "
-            f"[--jax gpu|cpu]")
-
-    if cameras_opt not in ("oak", "none"):
-        raise SystemExit(f"--cameras must be oak|none, got '{cameras_opt}'")
-    if CAM_SOURCE not in ("head", "left", "right"):
-        raise SystemExit(
-            f"--camera-source must be head|left|right, got '{CAM_SOURCE}'")
     ## Applied before TeleopConfig() is built, since its scale/deadband come
     ## from the environment through default_factory.
     if CAM_SOURCE != "head":
@@ -474,8 +444,8 @@ def main():
                   "right": "r_button_two"}[CAM_SOURCE]
     if "middle" in arm_names:
         if CAM_SOURCE == "head":
-            print(f"Camera arm: follows the HEAD "
-                  f"({'Y only' if MIDDLE_BUTTON == 'y' else 'Y, or whenever a gripper arm is driven'})")
+            print("Camera arm: follows the HEAD "
+                  "(Y, or whenever a gripper arm is driven)")
         else:
             print(f"Camera arm: follows the {CAM_SOURCE.upper()} controller "
                   f"— hold {'B' if CAM_SOURCE == 'right' else 'Y'} and move "
@@ -570,9 +540,6 @@ def main():
     ## if the arms that are physically present are in the problem.
     robot, arm_data = build_robot_model("all")
 
-    print()
-    print(_collision_banner(COLLISION_MODE))
-    print()
 
     coupled_ik = CoupledStudyIK(
         robot,
@@ -980,22 +947,15 @@ def main():
 
         link_guard.recovered(now(), teleop_state)
 
-        head_mat_raw = pose2mat(headset_data.h_pos, headset_data.h_quat)
-        head_mat = head_mat_raw
-        if HANDS_HEAD_RELATIVE:
-            # See data_collection.py: compose with the RAW head pose; the
-            # y-up basis fix measured up to 810 mm of fake hand motion.
-            controller_poses = {
-                "right": head_mat_raw @ pose2mat(headset_data.r_pos, headset_data.r_quat),
-                "left": head_mat_raw @ pose2mat(headset_data.l_pos, headset_data.l_quat),
-                "middle": head_mat,
-            }
-        else:
-            controller_poses = {
-                "right": pose2mat(headset_data.r_pos, headset_data.r_quat),
-                "left": pose2mat(headset_data.l_pos, headset_data.l_quat),
-                "middle": head_mat,
-            }
+        head_mat = pose2mat(headset_data.h_pos, headset_data.h_quat)
+        ## RAW controller streams, never composed through the head pose: see
+        ## data_collection.py -- composition made the gripper arms chase head
+        ## motion on hardware (2026-08).
+        controller_poses = {
+            "right": pose2mat(headset_data.r_pos, headset_data.r_quat),
+            "left": pose2mat(headset_data.l_pos, headset_data.l_quat),
+            "middle": head_mat,
+        }
 
         ## The camera arm reads its target from controller_poses["middle"], so
         ## redirecting it is exactly this one assignment.  head_mat is kept
@@ -1003,11 +963,6 @@ def main():
         ## the session yaw remap, and no controller can substitute for it.
         if CAM_SOURCE != "head":
             controller_poses["middle"] = controller_poses[CAM_SOURCE]
-
-        if DEBUG_HANDS and (tick_counter % 25 == 0):
-            print(f"[hands] h={np.round(np.asarray(headset_data.h_pos), 3)} "
-                  f"l={np.round(np.asarray(headset_data.l_pos), 3)} "
-                  f"r={np.round(np.asarray(headset_data.r_pos), 3)}")
 
         ## A controller that has fallen asleep keeps reporting its last pose
         ## bit-for-bit; the probe measured 0.5 m of drift when it re-acquires.
@@ -1055,8 +1010,7 @@ def main():
         ## head after it has lost the right to drive its own arm.
         if CAM_SOURCE == "head":
             arm_active["middle"] = (
-                cam_button_held if MIDDLE_BUTTON == "y" else
-                (arm_active["left"] or arm_active["right"] or cam_button_held))
+                arm_active["left"] or arm_active["right"] or cam_button_held)
         else:
             ## No coupling to the gripper arms here.  "the camera follows
             ## whenever a hand is working" is a statement about the operator's
@@ -1152,19 +1106,6 @@ def main():
                 target_pos, target_wxyz = compute_camera_arm_target(
                     cfg, arm_state, controller_pose, cmd_kin.T_cmd[arm],
                     cfg.R_cam_remap)
-                if DEBUG_HEAD and (tick_counter % 25 == 0):
-                    _dh = controller_pose[:3, 3] - arm_state.start_controller_pos
-                    _rm = (arm_state.session_remap
-                           if arm_state.session_remap is not None
-                           else cfg.R_cam_remap)
-                    _dr = _rm @ _dh
-                    _cmd = np.asarray(target_pos) - arm_state.start_robot_pos
-                    _ach = (np.asarray(cmd_kin.T_cmd[arm][4:])
-                            - arm_state.start_robot_pos)
-                    print(f"[head] d_raw={np.round(_dh, 3)} "
-                          f"d_robot={np.round(_dr, 3)} cmd={np.round(_cmd, 3)} "
-                          f"achieved={np.round(_ach, 3)} "
-                          f"(x=op-left, y=op-back, z=up; cmd<<d_robot = starved)")
             else:
                 target_pos, target_wxyz = compute_gripper_arm_target(
                     cfg, arm_state, controller_pose, cmd_kin.T_cmd[arm],
@@ -1184,15 +1125,6 @@ def main():
             if due_arms:
                 q_new = coupled_ik.solve(
                     cmd_kin.q_cmd, {arm: targets[arm] for arm in due_arms})
-
-                if LOG_CLEARANCE and (tick_counter % 25 == 0):
-                    _clr = coupled_ik.min_clearance(q_new)
-                    if _clr < COLLISION_MARGIN + 0.02:
-                        state = ("INSIDE MARGIN" if _clr < COLLISION_MARGIN
-                                 else "near")
-                        print(f"[collision] min sphere clearance "
-                              f"{_clr * 1e3:+.1f} mm ({state}, margin "
-                              f"{COLLISION_MARGIN * 1e3:.0f} mm)")
 
                 pending_cmds = []  # (arm, joint_idx, q_arm_cmd, prev_cmd)
                 for arm in due_arms:

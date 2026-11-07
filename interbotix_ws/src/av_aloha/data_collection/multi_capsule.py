@@ -211,36 +211,6 @@ def build(urdf, cache: Optional[Path] = CACHE, force: bool = False) -> Dict:
     return out
 
 
-def pair_distance(caps_a, T_a, caps_b, T_b) -> float:
-    """Min distance between two links' capsule unions, in world frame.
-
-    Vectorised over the k*m piece pairs in numpy -- no jax.  The fine tier
-    runs on one or two link pairs per tick, so the batched-on-device
-    machinery the coarse tier needs would cost more in dispatch than it
-    saves in arithmetic."""
-    from pyroki.collision import _utils
-
-    import jax.numpy as jnp
-
-    def segs(caps, T):
-        R, t = np.asarray(T)[:3, :3], np.asarray(T)[:3, 3]
-        c = np.stack([R @ np.asarray(x[0]) + t for x in caps])
-        a = np.stack([R @ np.asarray(x[1]) for x in caps])
-        r = np.array([float(x[2]) for x in caps])
-        h = np.array([float(x[3]) for x in caps])
-        return c - 0.5 * h[:, None] * a, c + 0.5 * h[:, None] * a, r
-
-    a0, a1, ra = segs(caps_a, T_a)
-    b0, b1, rb = segs(caps_b, T_b)
-    n, m = len(ra), len(rb)
-    A0 = np.repeat(a0, m, axis=0); A1 = np.repeat(a1, m, axis=0)
-    B0 = np.tile(b0, (n, 1));      B1 = np.tile(b1, (n, 1))
-    p, q = _utils.closest_segment_to_segment_points(
-        jnp.asarray(A0), jnp.asarray(A1), jnp.asarray(B0), jnp.asarray(B1))
-    d = np.linalg.norm(np.asarray(p) - np.asarray(q), axis=1)
-    return float((d - np.repeat(ra, m) - np.tile(rb, n)).min())
-
-
 def main() -> None:
     import argparse
 

@@ -95,7 +95,7 @@ plainly: this returns 0.0 for any overlap, and the gate only ever asks
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Tuple
 
 import numpy as np
 
@@ -279,17 +279,6 @@ def gjk_distance(VA: np.ndarray, VB: np.ndarray,
             return 0.0, it            # origin captured: the hulls overlap
 
     return float(np.linalg.norm(v)), max_iter
-
-
-def gjk_distance_hulls(hull_a, hull_b, T_a=None, T_b=None) -> float:
-    """Convenience wrapper for trimesh hulls with optional 4x4 poses."""
-    VA = np.asarray(hull_a.vertices, dtype=float)
-    VB = np.asarray(hull_b.vertices, dtype=float)
-    if T_a is not None:
-        VA = VA @ np.asarray(T_a)[:3, :3].T + np.asarray(T_a)[:3, 3]
-    if T_b is not None:
-        VB = VB @ np.asarray(T_b)[:3, :3].T + np.asarray(T_b)[:3, 3]
-    return gjk_distance(VA, VB)[0]
 
 
 ## ------------------------------------------------------------------ ##

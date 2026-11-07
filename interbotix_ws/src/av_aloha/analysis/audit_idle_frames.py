@@ -23,8 +23,8 @@ This script measures the effect so it is a number rather than a theory:
 Reads the parquet directly -- no lerobot, no ROS, no video decoding -- so it
 runs on a laptop against a copied dataset.
 
-FIXING IT is GIAVA_RECORD_GATE=teleop in data_collection.py (now the default),
-which simply does not write frames until teleop is first enabled.  For datasets
+FIXING IT is the record gate in data_collection.py (always on), which simply
+does not write frames until teleop is first enabled.  For datasets
 already recorded, the lead-in reported here is what you would trim.
 """
 
@@ -184,7 +184,7 @@ def main() -> None:
         print("A policy trained on this will reproduce that pose whenever the "
               "observation is\nambiguous or the scene stops moving -- which "
               "is what 'it goes back to reset when\nit finishes' looks like. "
-              "Re-record with GIAVA_RECORD_GATE=teleop (now the default),\n"
+              "Re-record (the record gate now drops the lead-in automatically),\n"
               "or trim the lead-in reported above from the existing episodes.")
     else:
         print(f"VERDICT: only {pct(at_start_pose)} of actions sit at the "

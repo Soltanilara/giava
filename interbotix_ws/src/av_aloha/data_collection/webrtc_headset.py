@@ -6,7 +6,6 @@ import queue
 import time
 import os
 import threading
-import cv2
 
 try:
     from google.cloud import firestore
@@ -205,7 +204,7 @@ class WebRTCHeadset:
                     data = json.dumps(data)
                     last_data = data
                     self.channel.send(data)
-            except Exception as e:
+            except Exception:
                 try:
                     if last_data is not None:
                         self.channel.send(last_data)

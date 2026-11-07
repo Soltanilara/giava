@@ -127,7 +127,8 @@ error the solver is even allowed to see.
 Give the camera arm a wider clamp window so the position cost sees a signal
 worth acting on: `cam_max_ee_step = 0.05` (a 5 cm window ⇒ max cost signal
 (10·0.05)² = 0.25, six times the starved value, while keeping anti-windup).
-Verify with `GIAVA_DEBUG_HEAD=1`, which now prints each stage: the raw head
+To verify, print each stage after `compute_camera_arm_target`: the raw head
 delta, the session-remapped robot delta, the net commanded offset, and what
 the arm actually achieved — the starvation (command ≈ 0 while you lean) is
-directly visible in those numbers, and so is its cure.
+directly visible in those numbers, and so is its cure.  (This printout used
+to sit behind `GIAVA_DEBUG_HEAD`; the flag is gone.)

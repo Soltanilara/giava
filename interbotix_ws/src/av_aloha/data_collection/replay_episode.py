@@ -46,7 +46,6 @@ import time
 
 import numpy as np
 import torch
-from lerobot.datasets import LeRobotDataset
 try:
     import rospy
 except ImportError:
@@ -650,11 +649,6 @@ def main():
 
     rospy.on_shutdown(request_stop)
 
-    ## Waist frame alignment, decided once from the pose measured after reset
-    ## and applied to every middle command, so the whole trajectory stays in
-    ## one frame instead of each command being re-judged independently.
-    waist_turn_shift = 0.0
-
     ## Cameras come up BEFORE the arms move so the first run is not recorded
     ## with half the streams missing.  An empty list here means "arms only";
     ## start_replay_cameras() prefers that to failing while the arms are live.
@@ -692,6 +686,9 @@ def main():
 
     def run_pass(run_idx):
         """One full replay of the episode.  Returns (steps_done, per-arm error)."""
+        ## Waist frame alignment, decided once from the pose measured after
+        ## reset and applied to every middle command, so the whole trajectory
+        ## stays in one frame.
         waist_turn_shift = 0.0
 
         for arm_name, bot in robots.items():
