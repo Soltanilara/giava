@@ -15,6 +15,7 @@ av_aloha/
   rgbd/                      reading RGB-D out of recorded datasets
   debug/                     interactive probes and hardware debug tools
   analysis/                  dataset and rollout analysis, relabelling
+  sim/                       MuJoCo tabletop for sim-to-real: scene from giava.urdf, servo model, sysid, DR, peg task (sim/README.md)
   archive/                   dead code, kept only until you delete it
 ```
 

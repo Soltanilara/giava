@@ -1,0 +1,96 @@
+{
+  "_README": [
+    "Physical layout of the GIAVA tabletop for the MuJoCo sim, WORLD frame",
+    "(giava.urdf root 'base': +x operator's left, +y toward the operator, +z up,",
+    "table surface at z = 0).  Metres.",
+    "",
+    "Arm placement is NOT here: it comes from giava.urdf, which holds the",
+    "measured base positions (1040 mm spacing, touch-calibrated left base).",
+    "",
+    "Every block has a 'measured' flag.  false = estimated from the top_scene",
+    "frames, good to a few cm.  Tape-measure it in the lab and flip the flag;",
+    "the README lists what to measure."
+  ],
+  "table": {
+    "measured": false,
+    "x_min": -0.63,
+    "x_max": 0.63,
+    "y_min": -0.45,
+    "y_max": 0.52,
+    "thickness": 0.04,
+    "height_above_floor": 0.75,
+    "note": "butcher-block wood; surface is the world z = 0 plane. x/far-edge from the 2026-10-11 top_scene board-plane fit; near edge not in view, estimated"
+  },
+  "frame": {
+    "measured": false,
+    "note": "black extrusion on the table, positions from rays through the 2026-10-11 table plane (origin_top_scene.png). Bars are [x0, y0, x1, y1] centre lines, world metres. The near outer bar is out of view -- position estimated.",
+    "bar_width": 0.019,
+    "bar_height": 0.02,
+    "bars": {
+      "outer_far": [
+        -0.61,
+        -0.425,
+        0.61,
+        -0.425
+      ],
+      "outer_left": [
+        0.6,
+        -0.425,
+        0.6,
+        0.5
+      ],
+      "outer_right": [
+        -0.6,
+        -0.425,
+        -0.6,
+        0.5
+      ],
+      "outer_near": [
+        -0.61,
+        0.5,
+        0.61,
+        0.5
+      ],
+      "inner_left": [
+        0.425,
+        -0.425,
+        0.425,
+        0.277
+      ],
+      "inner_right": [
+        -0.395,
+        -0.425,
+        -0.395,
+        0.277
+      ],
+      "crossbar": [
+        -0.395,
+        0.277,
+        0.425,
+        0.277
+      ]
+    },
+    "corner_struts": true
+  },
+  "room": {
+    "measured": false,
+    "note": "lab shelving behind the rig shows in top_scene, low_scene and the OAK; far_wall_y is the shelving plane (estimate) and carries the real backdrop texture",
+    "half_x": 2.2,
+    "half_y": 2.2,
+    "height": 2.6,
+    "floor_z": -0.75,
+    "far_wall_y": -1.25
+  },
+  "arm_poses": {
+    "_note": "named poses from data_collection/arm_config.py; the active arm is reset by the env, the others hold these",
+    "left": "rest",
+    "right": "forward",
+    "middle": "rest"
+  },
+  "physics": {
+    "timestep": 0.002,
+    "integrator": "implicitfast",
+    "cone": "elliptic",
+    "impratio": 10
+  }
+}

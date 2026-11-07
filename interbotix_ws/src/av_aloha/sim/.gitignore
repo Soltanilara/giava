@@ -1,0 +1,5 @@
+generated/
+sysid/logs/
+outputs/
+textures/real/
+__pycache__/

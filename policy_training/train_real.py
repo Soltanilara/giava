@@ -17,6 +17,7 @@ Usage (gym_av312 env):
   python train_real.py --root <dataset_run_dir> --policy smolvla   # needs env vla312
   python train_real.py --root <dataset_run_dir> --policy diffusion \
       --cameras left_wrist right_wrist top_scene --successes-only
+  python train_real.py --root <sim_dataset> --policy flow     # flow matching (multi_task_dit)
 
 Both policies train from the SAME dataset -- action space (absolute joint
 positions) and observations are identical; only chunking differs and it is
@@ -278,6 +279,48 @@ def build_policy_config(policy, fps, input_features, output_features,
             push_to_hub=False,
         )
 
+    if policy == "flow":
+        from lerobot.policies.multi_task_dit.configuration_multi_task_dit import MultiTaskDiTConfig
+        try:
+            import transformers  # noqa: F401  (CLIP encoders)
+        except ImportError:
+            raise SystemExit("--policy flow needs transformers (CLIP): run it in `vla312`. "
+                             "Never pip-install transformers into gym_av312.")
+
+        ## FLOW MATCHING, not a new architecture: lerobot's multi_task_dit
+        ## (CLIP vision + text encoders, DiT action head) with
+        ## objective="flow_matching".  Generative, so two different
+        ## demonstrated actions from one state are two modes rather than
+        ## their average -- the reason Ian suggested it over ACT's L1.
+        ##
+        ## Horizon ~1 s at the dataset's fps, half of it executed before
+        ## re-planning; 2 observation steps (the preset).  10 Euler steps at
+        ## inference: flow matching's straight paths do not need the
+        ## preset's 100, and 100 makes every chunk 10x slower in a 50 Hz loop.
+        horizon = chunk_size or max(16, int(round(1.0 * fps)))
+        n_act = n_action_steps or horizon // 2
+        if n_act > horizon - 1:
+            raise SystemExit(f"--n-action-steps {n_act} must be below --chunk-size {horizon}")
+        ## CLIP ViT-B/16 takes exactly 224x224.  Squash to a square first
+        ## (the side of the shorter image edge) and crop 224 from that:
+        ## a 4:3 frame cropped straight to 224 would lose a quarter of its
+        ## width, and the block can sit at the edge of top_scene.
+        hw = [tuple(f.shape[1:]) for k, f in input_features.items()
+              if k.startswith("observation.images.")]
+        side = max(224, min(hw[0])) if hw else 224
+        return MultiTaskDiTConfig(
+            input_features=input_features,
+            output_features=output_features,
+            objective="flow_matching",
+            horizon=horizon,
+            n_action_steps=n_act,
+            n_obs_steps=2,
+            num_integration_steps=10,
+            image_resize_shape=(side, side),
+            image_crop_shape=(224, 224) if side > 224 else None,
+            push_to_hub=False,
+        )
+
     from lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig
 
     ## Horizon must be divisible by the UNet's 2^3 downsampling.  64 ticks
@@ -300,7 +343,7 @@ def main():
     ap.add_argument("--root", required=True,
                     help="dataset run directory (holds meta.json + meta/)")
     ap.add_argument("--policy", required=True,
-                    choices=["act", "diffusion", "smolvla", "pi0", "pi05"])
+                    choices=["act", "diffusion", "flow", "smolvla", "pi0", "pi05"])
     ap.add_argument("--cameras", nargs="+", default=["all"],
                     help="camera names to train on (default: all in dataset)")
     ap.add_argument("--env-state", action="store_true",
@@ -355,8 +398,8 @@ def main():
                          "backward pass -- slower per step, much less "
                          "activation memory.")
     ap.add_argument("--chunk-size", type=int, default=None, metavar="N",
-                    help="ACT action-chunk length in ticks (default: 2 s at "
-                         "the dataset's fps, i.e. 100 at 50 Hz)")
+                    help="action horizon in ticks (default: ACT 2 s at the "
+                         "dataset's fps, i.e. 100 at 50 Hz; flow 1 s)")
     ap.add_argument("--n-action-steps", type=int, default=None, metavar="N",
                     help="how many of the predicted chunk to execute before "
                          "re-planning (default: the whole chunk, fully "

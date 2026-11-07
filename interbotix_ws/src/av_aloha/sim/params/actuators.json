@@ -1,0 +1,83 @@
+{
+  "_README": [
+    "Actuator parameters for the RIGHT arm, one block per joint.",
+    "DEFAULT = datasheet motors + armature/friction from MuJoCo Menagerie's",
+    "ALOHA model, damping near zero because back-EMF supplies it here.",
+    "sysid/fit_actuator.py overwrites this file with fitted values and",
+    "records provenance; keep the old file if you want to compare."
+  ],
+  "provenance": "fit_actuator.py 20261016_163250 (lab_cold): 28 fit / 6 validation trials; report /home/devi/giava/interbotix_ws/src/av_aloha/sim/outputs/sysid/20261016_163250_lab_cold",
+  "voltage": 12.0,
+  "latency_s": 0.022547823768801385,
+  "control_hz": 1000.0,
+  "registers": {
+    "Position_P_Gain": 800,
+    "Position_I_Gain": 0,
+    "Position_D_Gain": 0,
+    "Feedforward_1st_Gain": 0,
+    "Feedforward_2nd_Gain": 0,
+    "PWM_Limit": 885,
+    "Profile_Velocity": 140,
+    "Profile_Acceleration": 40,
+    "_source": "read_registers.py (2026-10-16 15:33:39)"
+  },
+  "joints": {
+    "waist": {
+      "motor": "XM540-W270",
+      "n_motors": 1,
+      "armature": 0.017915720547496884,
+      "frictionloss": 0.00509888113941705,
+      "damping": 1.2463199764724944,
+      "torque_scale": 1.0877215052502527
+    },
+    "shoulder": {
+      "motor": "XM540-W270",
+      "n_motors": 2,
+      "armature": 0.003815172108703955,
+      "frictionloss": 0.7268995376555534,
+      "damping": 0.005608875089510458,
+      "torque_scale": 1.1185038128001135
+    },
+    "elbow": {
+      "motor": "XM540-W270",
+      "n_motors": 2,
+      "armature": 0.012941256813770488,
+      "frictionloss": 1.2818071530032393,
+      "damping": 2.755094385310668,
+      "torque_scale": 2.6762015281155866
+    },
+    "forearm_roll": {
+      "motor": "XM540-W270",
+      "n_motors": 1,
+      "armature": 0.003031194370620854,
+      "frictionloss": 0.00892017387078421,
+      "damping": 0.7502860299801076,
+      "torque_scale": 0.8288212715181764
+    },
+    "wrist_angle": {
+      "motor": "XM540-W270",
+      "n_motors": 1,
+      "armature": 0.022294709816729066,
+      "frictionloss": 0.007468069788734808,
+      "damping": 1.6028049172268855,
+      "torque_scale": 2.4727282499375587
+    },
+    "wrist_rotate": {
+      "motor": "XM430-W350",
+      "n_motors": 1,
+      "armature": 0.003303935844674107,
+      "frictionloss": 0.00785377101273728,
+      "damping": 0.8964732722427828,
+      "torque_scale": 1.7733148201668811
+    }
+  },
+  "gripper": {
+    "_note": "current-based position mode, Current_Limit 100 (x 2.69 mA). Force limit from the current limit through a linkage of (0.041-0.010)/1.5 m/rad per finger; MEASURE grip force with a scale to confirm.",
+    "motor": "XM430-W350",
+    "current_limit_ma": 269.0,
+    "m_per_rad": 0.020667,
+    "kp": 2000.0,
+    "kd": 40.0,
+    "open_stop_rad": -0.376
+  }
+}

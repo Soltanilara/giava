@@ -1,0 +1,75 @@
+{
+  "_README": [
+    "Camera poses fitted without the robot anchor. cameras.py uses an entry here",
+    "only when calibration/ee_camera_transforms.json has no CALIBRATED entry for that camera.",
+    "T_parent_optical: OpenCV optical frame (x right, y down, z forward) in the parent frame."
+  ],
+  "cameras": {
+    "top_scene": {
+      "parent": "world",
+      "T_parent_optical": [
+        [
+          -0.9999605162389472,
+          -0.0021703424677777215,
+          -0.008617167557280956,
+          0.03651048025952003
+        ],
+        [
+          0.001653445335864496,
+          0.9073395075829326,
+          -0.42039539019556577,
+          0.3806091918450698
+        ],
+        [
+          0.008731098536782354,
+          -0.42039303941993766,
+          -0.9073000938639915,
+          0.8496504131116462
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "meta": {
+        "note": "board-plane + base fit, 2026-10-11 session",
+        "method": "table plane + camera height/tilt from the 2026-10-11 flat chessboard (measurements/pose_test_cube_20261011_164421/origin.json); x, y, yaw from the three arm bases read off origin_top_scene.png (2D rigid fit, residual 3/17/15 mm); low_scene = top_scene composed with stereo_20261011_162542.json.  Base pixels were read by eye: expect ~1 cm / ~1 deg.  Replace with the lab anchor (scene_extrinsics.py anchor) when it exists."
+      }
+    },
+    "low_scene": {
+      "parent": "world",
+      "T_parent_optical": [
+        [
+          -0.9994491490440285,
+          -0.03189773089906151,
+          0.009161508536123445,
+          0.027002030136349768
+        ],
+        [
+          -0.0054255507388544675,
+          -0.11529701581129147,
+          -0.9933162444781571,
+          0.24541472514315113
+        ],
+        [
+          0.03274082885857538,
+          -0.9928187815047124,
+          0.11506044158246388,
+          0.04869285659295408
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "meta": {
+        "note": "top_scene x stereo 2026-10-11",
+        "method": "table plane + camera height/tilt from the 2026-10-11 flat chessboard (measurements/pose_test_cube_20261011_164421/origin.json); x, y, yaw from the three arm bases read off origin_top_scene.png (2D rigid fit, residual 3/17/15 mm); low_scene = top_scene composed with stereo_20261011_162542.json.  Base pixels were read by eye: expect ~1 cm / ~1 deg.  Replace with the lab anchor (scene_extrinsics.py anchor) when it exists."
+      }
+    }
+  }
+}
